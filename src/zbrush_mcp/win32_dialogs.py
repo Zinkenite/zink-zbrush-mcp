@@ -1,0 +1,227 @@
+"""Win32 dialog automation helper scoped to a specific ZBrush process ID."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wintypes
+import os
+import threading
+import time
+from typing import Any, Dict, List, Set
+
+_WM_COMMAND = 0x0111
+_WM_SETTEXT = 0x000C
+_BM_CLICK = 0x00F5
+_IDOK = 1
+_IDYES = 6
+_SMTO_ABORTIFHUNG = 0x0002
+_MSG_TIMEOUT_MS = 2000
+
+_OVERWRITE_KEYWORDS = ("confirm", "replace", "overwrite", "already exist")
+
+if os.name == "nt":
+    _user32 = ctypes.windll.user32
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+
+    _user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumChildWindows.restype = wintypes.BOOL
+
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+
+    _user32.FindWindowExW.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+    ]
+    _user32.FindWindowExW.restype = wintypes.HWND
+
+    _user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetDlgItem.restype = wintypes.HWND
+
+    _user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        ctypes.c_void_p,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+    _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.PostMessageW.restype = wintypes.BOOL
+else:
+    _user32 = None
+
+
+def _get_class_name(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    _user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _get_window_text(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(512)
+    _user32.GetWindowTextW(hwnd, buf, 512)
+    return buf.value
+
+
+def _send_msg_timeout(hwnd: int, msg: int, wparam: int, lparam: int) -> bool:
+    result = ctypes.c_size_t(0)
+    ok = _user32.SendMessageTimeoutW(
+        hwnd,
+        msg,
+        wparam,
+        lparam,
+        _SMTO_ABORTIFHUNG,
+        _MSG_TIMEOUT_MS,
+        ctypes.byref(result),
+    )
+    return bool(ok)
+
+
+def _find_zbrush_dialogs(zbrush_pid: int) -> List[int]:
+    """Return visible top-level #32770 dialog HWNDs owned by zbrush_pid."""
+    matches: List[int] = []
+
+    def _callback(hwnd, _lparam):
+        if _user32.IsWindowVisible(hwnd):
+            pid = wintypes.DWORD(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == zbrush_pid and _get_class_name(hwnd) == "#32770":
+                matches.append(int(hwnd))
+        return True
+
+    cb = _WNDENUMPROC(_callback)
+    _user32.EnumWindows(cb, 0)
+    return matches
+
+
+def _collect_dialog_body_text(dialog_hwnd: int) -> str:
+    """Collect visible text from Static controls inside a #32770 dialog."""
+    parts: List[str] = [_get_window_text(dialog_hwnd)]
+
+    def _child_cb(child_hwnd, _lparam):
+        if _get_class_name(child_hwnd) == "Static":
+            txt = _get_window_text(child_hwnd)
+            if txt:
+                parts.append(txt)
+        return True
+
+    cb = _WNDENUMPROC(_child_cb)
+    _user32.EnumChildWindows(dialog_hwnd, cb, 0)
+    return " ".join(parts).lower()
+
+
+def _is_overwrite_prompt(dialog_hwnd: int) -> bool:
+    body = _collect_dialog_body_text(dialog_hwnd)
+    return any(kw in body for kw in _OVERWRITE_KEYWORDS)
+
+
+def _find_save_filename_edit(dialog_hwnd: int) -> int:
+    """Locate the filename Edit control inside a Win32 Save File dialog."""
+    combo_ex = _user32.FindWindowExW(dialog_hwnd, None, "ComboBoxEx32", None)
+    if combo_ex:
+        combo = _user32.FindWindowExW(combo_ex, None, "ComboBox", None)
+        if combo:
+            edit = _user32.FindWindowExW(combo, None, "Edit", None)
+            if edit:
+                return int(edit)
+
+    for ctrl_id in (1148, 1001):
+        ctrl = _user32.GetDlgItem(dialog_hwnd, ctrl_id)
+        if ctrl:
+            cls = _get_class_name(ctrl)
+            if cls == "Edit":
+                return int(ctrl)
+            edit = _user32.FindWindowExW(ctrl, None, "Edit", None)
+            if edit:
+                return int(edit)
+
+    direct_edit = _user32.FindWindowExW(dialog_hwnd, None, "Edit", None)
+    return int(direct_edit) if direct_edit else 0
+
+
+def auto_fill_zbrush_save_dialog(
+    zbrush_pid: int,
+    filepath: str,
+    overwrite: bool,
+    stop_event: threading.Event,
+    stats: Dict[str, Any],
+    poll_interval: float = 0.15,
+) -> Dict[str, Any]:
+    """Watch for ZBrush Save/Overwrite dialogs and confirm them automatically.
+
+    Runs in a worker thread while a blocking ZBrush plugin command (such as
+    Multi Map Exporter's Create All Maps, FBX Export, or STL Export) executes
+    on ZBrush's main thread.
+    """
+    stats.setdefault("save_dialogs_handled", 0)
+    stats.setdefault("overwrite_dialogs_handled", 0)
+    stats.setdefault("titles", [])
+
+    if os.name != "nt" or _user32 is None or not zbrush_pid:
+        return stats
+
+    norm_path = os.path.normpath(filepath)
+    handled_hwnds: Set[int] = set()
+
+    while not stop_event.is_set():
+        try:
+            for hwnd in _find_zbrush_dialogs(zbrush_pid):
+                if hwnd in handled_hwnds:
+                    continue
+
+                title = _get_window_text(hwnd)
+                edit_hwnd = _find_save_filename_edit(hwnd)
+                ok_btn = int(_user32.GetDlgItem(hwnd, _IDOK) or 0)
+
+                if edit_hwnd and ok_btn:
+                    text_buf = ctypes.create_unicode_buffer(norm_path)
+                    _send_msg_timeout(
+                        edit_hwnd,
+                        _WM_SETTEXT,
+                        0,
+                        ctypes.cast(text_buf, ctypes.c_void_p).value or 0,
+                    )
+                    time.sleep(0.1)
+                    _send_msg_timeout(hwnd, _WM_COMMAND, _IDOK, ok_btn)
+                    if _user32.IsWindowVisible(hwnd):
+                        _user32.PostMessageW(ok_btn, _BM_CLICK, 0, 0)
+
+                    handled_hwnds.add(hwnd)
+                    stats["save_dialogs_handled"] += 1
+                    stats["titles"].append(title)
+                    continue
+
+                if overwrite and not _user32.FindWindowExW(hwnd, None, "ComboBoxEx32", None):
+                    yes_btn = int(_user32.GetDlgItem(hwnd, _IDYES) or 0)
+                    if yes_btn and _is_overwrite_prompt(hwnd):
+                        _send_msg_timeout(hwnd, _WM_COMMAND, _IDYES, yes_btn)
+                        if _user32.IsWindowVisible(hwnd):
+                            _user32.PostMessageW(yes_btn, _BM_CLICK, 0, 0)
+
+                        handled_hwnds.add(hwnd)
+                        stats["overwrite_dialogs_handled"] += 1
+                        stats["titles"].append(title)
+        except Exception as e:
+            stats["last_error"] = str(e)
+
+        stop_event.wait(poll_interval)
+
+    return stats

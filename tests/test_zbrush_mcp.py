@@ -1,0 +1,477 @@
+"""Unit tests for zink-zbrush-mcp bridge plugin, socket client, and server tools."""
+
+import asyncio
+import importlib.util
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+BRIDGE_PATH = REPO_ROOT / "zbrush_plugin" / "mcp_bridge.py"
+spec = importlib.util.spec_from_file_location("mcp_bridge_under_test", str(BRIDGE_PATH))
+mcp_bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mcp_bridge)
+
+from zbrush_mcp.modules.bridge import BridgeError, SocketBridge
+from zbrush_mcp.modules.render import RenderModule
+
+
+def _make_minimal_png(width: int, height: int) -> bytes:
+    """Create a valid minimal RGBA PNG without requiring Pillow."""
+    raw = b"".join(b"\x00" + (b"\x80\x80\x80\xff" * width) for _ in range(height))
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+
+class FakeZBC:
+    """Mock ZBrush 2026 `zbrush.commands` module matching verified SDK signatures."""
+
+    def __init__(self):
+        self.pressed = []
+        self.mods = {}
+        self.ui = {
+            "Tool:Geometry:SDiv": 2.0,
+            "Tool:Geometry:Smt": 1.0,
+            "Tool:Geometry:DynaMesh:Resolution": 128.0,
+            "Tool:Geometry:DynaMesh:Blur": 2.0,
+            "Tool:Geometry:DynaMesh:Project": 0.0,
+            "Tool:Geometry:ZRemesher:Target Polygons Count": 5.0,
+            "Tool:Geometry:ZRemesher:Adapt": 1.0,
+            "Tool:Geometry:ZRemesher:KeepGroups": 0.0,
+            "Tool:Geometry:ZRemesher:KeepCreases": 0.0,
+            "ZPlugin:Decimation Master:% of decimation": 50.0,
+            "ZPlugin:Decimation Master:Keep UVs": 0.0,
+            "Draw:Draw Size": 64.0,
+            "Draw:Z Intensity": 25.0,
+            "Draw:Focal Shift": 0.0,
+            "Draw:ZAdd": 1.0,
+            "Draw:ZSub": 0.0,
+            "Draw:Rgb": 0.0,
+            "Transform:Activate Symmetry": 1.0,
+            "Transform:>X<": 1.0,
+            "Transform:>Y<": 0.0,
+            "Transform:>Z<": 0.0,
+            "Transform:Solo": 0.0,
+            "Document:Width": 2048.0,
+            "Document:Height": 2048.0,
+            "Tool:Polypaint:Colorize": 0.0,
+            "Tool:UV Map:UV Map Size": 4096.0,
+            "Render:BPR RenderPass:SPix": 3.0,
+            "Render:Render Properties:Shadows": 1.0,
+            "Render:Render Properties:AO": 0.0,
+            "Render:Render Properties:SSS": 0.0,
+            "Render:Render Properties:WaxPreview": 0.0,
+            "ZPlugin:Multi Map Exporter:Displacement": 1.0,
+            "ZPlugin:Multi Map Exporter:Map Size": 2048.0,
+            "ZPlugin:Multi Map Exporter:Export Options:Displacement Map:32Bit": 1.0,
+            "ZPlugin:Multi Map Exporter:Export Options:Displacement Map:EXR": 1.0,
+        }
+        self.titles = {
+            "Brush:Current Brush": r"C:\Program Files\Maxon ZBrush 2026\ZData\BrushPresets\ClayBuildup.zbp",
+            "Tool:Current Tool": r"C:\Users\Public\Documents\ZBrushData2026\ZPluginData\MultiMapExporterData\bust_LP",
+        }
+        self.subtools = [
+            {"name": r"C:\tmp\bust_LP", "status": 0x01, "polys": 12000, "verts": 12002},
+            {"name": "eyes", "status": 0x00, "polys": 2000, "verts": 2002},
+        ]
+        self.active_subtool = 0
+        self.active_tool = 48
+        # (pos_x, pos_y, pos_z, scale_x, scale_y, scale_z, rot_x, rot_y, rot_z)
+        self.transform = [100.0, 200.0, 0.0, 500.0, 500.0, 500.0, -5.0, 30.0, 0.0]
+        self.colors = []
+        self.strokes = []
+        self.next_filename = None
+        self.timeline_time = 0.25
+        self.keyframes = [0.0, 0.5, 1.0]
+        self.freeze_calls = 0
+
+    class Stroke:
+        def __init__(self, spec_str: str):
+            self.spec_str = spec_str
+
+    def zbrush_info(self, idx: int) -> float:
+        return {0: 2026.001, 3: 4096.5, 8: 32768.0}.get(idx, 0.0)
+
+    def exists(self, path: str) -> bool:
+        return path in self.ui or path in self.titles or path in (
+            "Tool:Geometry:Modify Topology:Mirror And Weld",
+            "Tool:Deformation:Mirror",
+            "Tool:Geometry:Modify Topology:Close Holes",
+            "Tool:Geometry:Modify Topology:Del Hidden",
+        )
+
+    def get(self, path: str) -> float:
+        if path not in self.ui:
+            raise ValueError(f"Missing UI item: {path}")
+        return self.ui[path]
+
+    def set(self, path: str, value: float) -> None:
+        self.ui[path] = float(value)
+
+    def get_min(self, path: str) -> float:
+        return 1.0 if path == "Tool:Geometry:SDiv" else 0.0
+
+    def get_max(self, path: str) -> float:
+        return 5.0 if path == "Tool:Geometry:SDiv" else 100.0
+
+    def get_title(self, path: str) -> str:
+        if path == "Tool:Current Tool":
+            return self.subtools[self.active_subtool]["name"]
+        return self.titles[path]
+
+    def press(self, path: str) -> None:
+        self.pressed.append(path)
+        if path == "Tool:Export" and self.next_filename:
+            with open(self.next_filename, "w", encoding="utf-8") as f:
+                f.write("o exported\n")
+        elif path == "Document:Export" and self.next_filename:
+            with open(self.next_filename, "wb") as f:
+                f.write(_make_minimal_png(1600, 1200))
+
+    def set_next_filename(self, filepath: str) -> None:
+        self.next_filename = filepath
+
+    def set_mod(self, path: str, val: int) -> None:
+        self.mods[path] = val
+
+    def rgb(self, r: int, g: int, b: int) -> int:
+        return (int(r) << 16) + (int(g) << 8) + int(b)
+
+    def set_color(self, r: int, g: int, b: int) -> None:
+        assert isinstance(r, int) and isinstance(g, int) and isinstance(b, int)
+        assert 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255
+        self.colors.append((r, g, b))
+
+    def canvas_stroke(self, stroke) -> bool:
+        self.strokes.append(stroke.spec_str)
+        return True
+
+    def freeze(self, fn) -> None:
+        self.freeze_calls += 1
+        fn()
+
+    def get_subtool_count(self) -> int:
+        return len(self.subtools)
+
+    def get_active_subtool_index(self) -> int:
+        return self.active_subtool
+
+    def select_subtool(self, index: int) -> None:
+        self.active_subtool = index
+
+    def get_subtool_status(self, index: int) -> int:
+        return self.subtools[index]["status"]
+
+    def set_subtool_status(self, index: int, value: int) -> None:
+        self.subtools[index]["status"] = value
+
+    def locate_subtool_by_name(self, name: str) -> int:
+        for i, st in enumerate(self.subtools):
+            if os.path.basename(st["name"].replace("\\", "/")) == name:
+                return i
+        return -1
+
+    def get_active_tool_index(self) -> int:
+        return self.active_tool
+
+    def get_active_tool_path(self) -> str:
+        return self.subtools[self.active_subtool]["name"]
+
+    def set_tool_path(self, index: int, path: str) -> int:
+        self.subtools[self.active_subtool]["name"] = path
+        return 1
+
+    def query_mesh3d(self, prop: int):
+        st = self.subtools[self.active_subtool]
+        if prop == 0:
+            return [st["verts"]]
+        if prop == 1:
+            return [st["polys"]]
+        if prop == 2:
+            return [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
+        if prop == 3:
+            return [0.0, 0.0, 2.0, 1.0]
+        if prop == 4:
+            return [0.0, 0.0]
+        if prop == 5:
+            return [-1.0, -1.0]
+        return []
+
+    def is_polymesh3d_solid(self) -> bool:
+        return True
+
+    def get_polymesh3d_area(self) -> float:
+        return 42.5
+
+    def get_polymesh3d_volume(self) -> float:
+        return 10.25
+
+    def get_transform(self):
+        return list(self.transform)
+
+    def set_transform(self, px, py, pz, sx, sy, sz, rx, ry, rz):
+        self.transform = [px, py, pz, sx, sy, sz, rx, ry, rz]
+
+    def get_timeline_time(self) -> float:
+        return self.timeline_time
+
+    def set_timeline_time(self, t: float) -> int:
+        self.timeline_time = t
+        return 1
+
+    def get_keyframes_count(self) -> int:
+        return len(self.keyframes)
+
+    def get_keyframe_time(self, idx: int) -> float:
+        return self.keyframes[idx]
+
+    def new_keyframe(self, t=None) -> int:
+        self.keyframes.append(self.timeline_time if t is None else t)
+        return len(self.keyframes)
+
+    def delete_keyframe(self, idx: int) -> int:
+        self.keyframes.pop(idx)
+        return 1
+
+
+class TestBridgeHandlers(unittest.TestCase):
+    def setUp(self):
+        self.fake_zbc = FakeZBC()
+        self.p1 = patch.object(mcp_bridge, "zbc", self.fake_zbc)
+        self.p2 = patch.object(mcp_bridge, "ZBRUSH_AVAILABLE", True)
+        self.p1.start()
+        self.p2.start()
+        self.bridge = mcp_bridge.ZBrushMCPBridge()
+
+    def tearDown(self):
+        self.p1.stop()
+        self.p2.stop()
+
+    def test_get_zbrush_info(self):
+        res = self.bridge._handle_get_zbrush_info()
+        self.assertEqual(res["version"], "2026.001")
+        self.assertEqual(res["memory_used"], 4096)
+        self.assertEqual(res["total_memory_mb"], 32768)
+        self.assertEqual(res["bridge_version"], mcp_bridge.BRIDGE_VERSION)
+
+    def test_list_and_select_subtools(self):
+        res = self.bridge._handle_list_subtools(include_hidden=True, include_poly_count=True)
+        self.assertGreaterEqual(self.fake_zbc.freeze_calls, 1)
+        self.assertEqual(res["subtools"][0]["name"], "bust_LP")
+        self.assertEqual(res["subtools"][0]["poly_count"], 12000)
+        self.assertEqual(self.bridge._handle_select_subtool(index=0)["selected"], 0)
+        with self.assertRaises(ValueError):
+            self.bridge._handle_select_subtool(name="does_not_exist")
+
+    def test_visibility_and_hide_all(self):
+        self.bridge._handle_set_subtool_visibility(index=1, visible=True)
+        self.assertEqual(self.fake_zbc.subtools[1]["status"] & 0x01, 1)
+        self.bridge._handle_hide_all_subtools()
+        self.assertEqual(self.fake_zbc.subtools[0]["status"] & 0x01, 1)
+        self.assertEqual(self.fake_zbc.subtools[1]["status"] & 0x01, 0)
+
+    def test_transform_order_and_camera_views(self):
+        t = self.bridge._handle_get_transform()
+        self.assertEqual(t["position"], {"x": 100.0, "y": 200.0, "z": 0.0})
+        self.assertEqual(t["scale"], {"x": 500.0, "y": 500.0, "z": 500.0})
+        self.assertEqual(t["rotation"], {"x": -5.0, "y": 30.0, "z": 0.0})
+
+        self.bridge._handle_rotate_subtool(angles={"x": 0.0, "y": 15.0, "z": 0.0})
+        self.assertEqual(self.fake_zbc.transform[3:6], [500.0, 500.0, 500.0])
+        self.assertEqual(self.fake_zbc.transform[6:9], [-5.0, 45.0, 0.0])
+
+        self.bridge._handle_scale_subtool(factors={"x": 2.0, "y": 0.5, "z": 1.0})
+        self.assertEqual(self.fake_zbc.transform[3:6], [1000.0, 250.0, 500.0])
+
+        self.bridge._handle_set_transform(position={"x": 10.0, "y": 20.0, "z": 30.0})
+        self.assertEqual(self.fake_zbc.transform[0:3], [10.0, 20.0, 30.0])
+        self.assertEqual(self.fake_zbc.transform[3:6], [1000.0, 250.0, 500.0])
+
+        self.bridge._handle_set_camera_view(view="front", fit=True)
+        self.assertEqual(self.fake_zbc.transform[6:9], [0.0, 0.0, 0.0])
+        self.assertIn("Transform:Fit", self.fake_zbc.pressed)
+
+    def test_colors_strokes_brush_and_symmetry(self):
+        self.bridge._handle_fill_color(color={"r": 1.0, "g": 0.5, "b": 0.0})
+        self.assertEqual(self.fake_zbc.colors[-1], (255, 128, 0))
+        self.assertIn("Color:FillObject", self.fake_zbc.pressed)
+
+        self.bridge._handle_perform_stroke(
+            points=[{"x": 100, "y": 150}, {"x": 200, "y": 250}],
+            brush_size=32,
+            brush_intensity=40.0,
+        )
+        self.assertEqual(self.fake_zbc.strokes[-1], "(ZObjStrokeV02n2=H64V96HC8VFA)")
+        self.assertEqual(self.fake_zbc.ui["Draw:Draw Size"], 32.0)
+
+        bs = self.bridge._handle_get_brush_settings()
+        self.assertEqual(bs["name"], "ClayBuildup")
+        self.assertEqual(bs["size"], 32)
+
+        self.bridge._handle_enable_symmetry("y")
+        self.assertEqual(self.fake_zbc.ui["Transform:Activate Symmetry"], 1.0)
+        self.assertEqual(self.fake_zbc.ui["Transform:>Y<"], 1.0)
+        self.bridge._handle_disable_symmetry()
+        self.assertEqual(self.fake_zbc.ui["Transform:Activate Symmetry"], 0.0)
+
+    def test_mesh_operations_and_mme(self):
+        self.bridge._handle_subdivide(levels=2, smooth=False)
+        self.assertEqual(self.fake_zbc.pressed.count("Tool:Geometry:Divide"), 2)
+        self.assertEqual(self.fake_zbc.ui["Tool:Geometry:Smt"], 1.0)
+
+        self.bridge._handle_decimate(target_percentage=25.0, keep_uvs=True)
+        self.assertIn("ZPlugin:Decimation Master:Pre-process Current", self.fake_zbc.pressed)
+        self.assertIn("ZPlugin:Decimation Master:Decimate Current", self.fake_zbc.pressed)
+
+        self.bridge._handle_zremesher(target_poly_count=5000, adaptive=True, keep_groups=True)
+        self.assertEqual(self.fake_zbc.ui["Tool:Geometry:ZRemesher:Target Polygons Count"], 5.0)
+        self.assertEqual(self.fake_zbc.ui["Tool:Geometry:ZRemesher:KeepGroups"], 1.0)
+
+        self.bridge._handle_mirror(axis="x", merge=True)
+        self.assertEqual(
+            self.fake_zbc.mods["Tool:Geometry:Modify Topology:Mirror And Weld"], 1
+        )
+        self.bridge._handle_mirror(axis="z", merge=False)
+        self.assertEqual(self.fake_zbc.mods["Tool:Deformation:Mirror"], 4)
+
+        mme = self.bridge._handle_set_mme_settings({"map_size": 4096, "disp_32bit": True})
+        self.assertEqual(mme["map_size"], 4096.0)
+        self.assertEqual(mme["disp_32bit"], 1.0)
+
+    def test_batch_turntable_undo_and_presets(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res_exp = self.bridge._handle_batch_export(output_dir=tmpdir, format="obj", subdiv_level=1)
+            self.assertEqual(res_exp["succeeded"], 1)
+            self.assertTrue(os.path.exists(os.path.join(tmpdir, "bust_LP.obj")))
+
+            res_tt = self.bridge._handle_render_turntable(output_dir=tmpdir, frames=4, render_bpr=False)
+            self.assertEqual(res_tt["frames_rendered"], 4)
+
+        res_dec = self.bridge._handle_batch_decimate(target_percentage=30.0)
+        self.assertEqual(res_dec["succeeded"], 1)
+        res_mat = self.bridge._handle_batch_apply_material(material_name="MatCap Gray")
+        self.assertEqual(res_mat["succeeded"], 1)
+        self.bridge._handle_undo(steps=2)
+        self.bridge._handle_redo(steps=1)
+        self.assertEqual(self.fake_zbc.pressed.count("Edit:Tool:Undo"), 2)
+        self.assertEqual(self.fake_zbc.pressed.count("Edit:Tool:Redo"), 1)
+
+
+class TestSocketBridgeAndServer(unittest.IsolatedAsyncioTestCase):
+    async def test_socket_bridge_request_matching_and_auto_reconnect(self):
+        call_count = 0
+        drop_first = True
+
+        async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            nonlocal call_count, drop_first
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                call_count += 1
+                req = json.loads(line.decode("utf-8"))
+                if drop_first:
+                    drop_first = False
+                    writer.close()
+                    await writer.wait_closed()
+                    return
+                # Send a spurious mismatched response id first, then the matching id
+                bad_resp = {"id": "wrong", "status": "success", "result": {"ok": False}}
+                good_resp = {"id": req["id"], "status": "success", "result": {"echo": req["type"]}}
+                writer.write((json.dumps(bad_resp) + "\n" + json.dumps(good_resp) + "\n").encode("utf-8"))
+                await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        bridge = SocketBridge(host="127.0.0.1", port=port, timeout=2.0)
+        try:
+            await bridge.connect()
+            resp = await bridge.send_command("ping", {})
+            self.assertEqual(resp["result"]["echo"], "ping")
+            self.assertEqual(call_count, 2)
+        finally:
+            await bridge.disconnect()
+            server.close()
+            await server.wait_closed()
+
+    async def test_socket_bridge_timeout(self):
+        async def slow_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            await reader.readline()
+            await asyncio.sleep(1.0)
+            writer.close()
+
+        server = await asyncio.start_server(slow_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        bridge = SocketBridge(host="127.0.0.1", port=port, timeout=0.15)
+        try:
+            await bridge.connect()
+            with self.assertRaises(BridgeError):
+                await bridge.send_command("slow", {})
+        finally:
+            await bridge.disconnect()
+            server.close()
+            await server.wait_closed()
+
+    async def test_capture_viewport_resize(self):
+        class StubBridge:
+            async def send_command(self, cmd, params=None, timeout=None):
+                with open(params["filepath"], "wb") as f:
+                    f.write(_make_minimal_png(1200, 600))
+                return {"status": "success", "result": {"width": 1200, "height": 600}}
+
+        mod = RenderModule(StubBridge())
+        data = await mod.capture_viewport(max_size=300)
+        self.assertTrue(data.startswith(b"\x89PNG"))
+        try:
+            from PIL import Image as PILImage
+
+            with PILImage.open(io.BytesIO(data)) as img:
+                self.assertLessEqual(max(img.size), 300)
+        except ImportError:
+            pass
+
+    async def test_mcp_press_and_set_report_errors(self):
+        import mcp_server
+
+        class ErrClient:
+            async def press(self, ui_path):
+                raise RuntimeError("Interface item not found")
+
+            async def set_value(self, ui_path, value):
+                raise RuntimeError("Interface item not found")
+
+        ctx = SimpleNamespace(
+            request_context=SimpleNamespace(lifespan_context=SimpleNamespace(client=ErrClient()))
+        )
+        r1 = await mcp_server.zbrush_press_button("Invalid:Path", ctx)
+        r2 = await mcp_server.zbrush_set_ui_value("Invalid:Path", 1.0, ctx)
+        self.assertFalse(r1["success"])
+        self.assertFalse(r2["success"])
+
+
+if __name__ == "__main__":
+    unittest.main()
