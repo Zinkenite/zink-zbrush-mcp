@@ -13,7 +13,7 @@ ZBRUSH_MCP_HOST and ZBRUSH_MCP_PORT environment variables).
 
 Protocol:
     Commands are newline-delimited JSON objects:
-        {"id": "...", "type": "command_name", "params": {...}}
+        {"id": "...", "token": "...", "type": "command_name", "params": {...}}
     Responses are newline-delimited JSON objects:
         {"id": "...", "status": "success"|"error", "result": {...}}
 """
@@ -23,6 +23,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import select
 import socket
 import sys
@@ -32,7 +33,23 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "1.0.0"
+BRIDGE_VERSION = "2.0.0"
+
+
+_MAX_FRAME = 8 * 1024 * 1024
+_MAX_CLIENTS = 8
+
+
+def _publish_token(port: int, token: str) -> None:
+    directory = os.path.join(os.environ["LOCALAPPDATA"], "ZBrushMCP")
+    os.makedirs(directory, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+        tmp.write(token.encode("ascii"))
+    try:
+        os.replace(tmp.name, os.path.join(directory, f"{port}.token"))
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
 
 def _compute_bridge_hash() -> str:
@@ -201,7 +218,10 @@ class ZBrushMCPBridge:
     """Bridge between MCP server and ZBrush."""
 
     def __init__(self, host: str = "localhost", port: int = 9877):
-        self.host = host
+        if host not in ("localhost", "127.0.0.1"):
+            raise ValueError("The bridge must bind to loopback")
+        self.host = "127.0.0.1"
+        self._token = secrets.token_hex(32)
         self.port = port
         self._server_socket: Optional[socket.socket] = None
         self._running = False
@@ -211,7 +231,8 @@ class ZBrushMCPBridge:
         self._in_tick = False
         self._first_tick_logged = False
         self._clients: List[socket.socket] = []
-        self._buffers: Dict[socket.socket, bytes] = {}
+        self._buffers: Dict[socket.socket, bytearray] = {}
+        self._outgoing: Dict[socket.socket, memoryview] = {}
 
         self._handlers = {
             # System
@@ -306,6 +327,7 @@ class ZBrushMCPBridge:
             "set_secondary_color": self._handle_set_secondary_color,
             "swap_colors": self._handle_swap_colors,
             # Multi Map Exporter
+            "multi_map_export": self._handle_multi_map_export,
             "get_mme_settings": self._handle_get_mme_settings,
             "set_mme_settings": self._handle_set_mme_settings,
             # Render
@@ -359,11 +381,13 @@ class ZBrushMCPBridge:
 
         try:
             self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             self._server_socket.bind((self.host, self.port))
             self._server_socket.listen(4)
             self._server_socket.setblocking(False)
 
+            self._token = secrets.token_hex(32)
+            _publish_token(self.port, self._token)
             self._running = True
             self._first_tick_logged = False
             self._timer_cb = TIMERPROC(self._on_timer)
@@ -417,6 +441,7 @@ class ZBrushMCPBridge:
         if client in self._clients:
             self._clients.remove(client)
         self._buffers.pop(client, None)
+        self._outgoing.pop(client, None)
         try:
             client.close()
         except Exception:
@@ -442,7 +467,8 @@ class ZBrushMCPBridge:
 
         watch = [self._server_socket] + list(self._clients)
         try:
-            readable, _, errored = select.select(watch, [], watch, 0.0)
+            readers = [sock for sock in watch if sock not in self._outgoing]
+            readable, writable, errored = select.select(readers, list(self._outgoing), watch, 0.0)
         except Exception as e:
             _log(f"select error: {e}")
             for client in list(self._clients):
@@ -454,13 +480,36 @@ class ZBrushMCPBridge:
             if sock is not self._server_socket:
                 self._close_client(sock)
 
+        for sock in writable:
+            if sock not in self._outgoing:
+                continue
+            pending = self._outgoing[sock]
+            try:
+                sent = sock.send(pending[:65536])
+            except BlockingIOError:
+                continue
+            except OSError:
+                self._close_client(sock)
+                continue
+            if not sent:
+                self._close_client(sock)
+            elif sent == len(pending):
+                del self._outgoing[sock]
+            else:
+                self._outgoing[sock] = pending[sent:]
+
         for sock in readable:
+            if sock in errored:
+                continue
             if sock is self._server_socket:
                 try:
                     client, addr = self._server_socket.accept()
+                    if len(self._clients) >= _MAX_CLIENTS:
+                        client.close()
+                        continue
                     client.setblocking(False)
                     self._clients.append(client)
-                    self._buffers[client] = b""
+                    self._buffers[client] = bytearray()
                     _log(f"Client connected from {addr}")
                 except BlockingIOError:
                     pass
@@ -481,52 +530,50 @@ class ZBrushMCPBridge:
                     self._close_client(sock)
                     continue
 
-                buf = self._buffers.get(sock, b"") + data
-                self._buffers[sock] = buf
-                self._drain_client_buffer(sock)
+                self._buffers[sock].extend(data)
+
+        # One request per client per tick. A slow reader cannot block the UI.
+        for client in list(self._clients):
+            if client not in self._outgoing:
+                self._drain_client_buffer(client)
 
     def _drain_client_buffer(self, client: socket.socket) -> None:
-        decoder = json.JSONDecoder()
-        while client in self._buffers:
-            buf = self._buffers[client]
-            if not buf:
-                break
-            try:
-                text = buf.decode("utf-8", errors="strict")
-            except UnicodeDecodeError as exc:
-                # Only wait if the error is due to a truncated multi-byte tail (<= 4 bytes)
-                if exc.end == len(buf) and (exc.end - exc.start) < 4:
-                    break
-                _log(f"Malformed UTF-8 from client; closing socket: {exc}")
-                self._close_client(client)
-                break
+        buf = self._buffers[client]
+        end = buf.find(b"\n")
+        if end > _MAX_FRAME or (end < 0 and len(buf) > _MAX_FRAME):
+            self._close_client(client)
+            return
+        if end < 0:
+            return
 
-            stripped = text.lstrip()
-            if not stripped:
-                self._buffers[client] = b""
-                break
+        try:
+            command = json.loads(buf[:end].decode("utf-8"))
+            del buf[:end + 1]
+            if not isinstance(command, dict):
+                raise ValueError
+            token = command.pop("token", None)
+            if not isinstance(token, str) or not secrets.compare_digest(token, self._token):
+                raise ValueError
+            req_id = command.get("id")
+            if not isinstance(req_id, str) or not 1 <= len(req_id) <= 128:
+                raise ValueError
+            if not isinstance(command.get("type"), str) or not isinstance(command.get("params", {}), dict):
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            self._close_client(client)
+            return
 
-            try:
-                command, end_idx = decoder.raw_decode(stripped)
-            except json.JSONDecodeError:
-                break
-
-            remaining = stripped[end_idx:].lstrip()
-            self._buffers[client] = remaining.encode("utf-8")
-
-            _log(f"Parsed command: {command.get('type')}")
-            response = self._execute_command(command)
-            _log(f"Executed command {command.get('type')}: status={response.get('status')}")
-
-            payload = (json.dumps(response) + "\n").encode("utf-8")
-            try:
-                client.settimeout(2.0)
-                client.sendall(payload)
-                client.setblocking(False)
-            except Exception as e:
-                _log(f"sendall error: {e}")
-                self._close_client(client)
-                break
+        response = self._execute_command(command)
+        try:
+            payload = json.dumps(response, allow_nan=False).encode("utf-8")
+            if len(payload) > _MAX_FRAME:
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            payload = json.dumps({
+                "id": req_id, "status": "error",
+                "message": "Command ran but its result was invalid or exceeded 8 MiB. Check before retrying.",
+            }).encode("utf-8")
+        self._outgoing[client] = memoryview(payload + b"\n")
 
     def _execute_command(self, command: Dict[str, Any]) -> Dict[str, Any]:
         req_id = command.get("id")
@@ -541,7 +588,11 @@ class ZBrushMCPBridge:
             return resp
 
         try:
-            _log(f"Calling handler for {cmd_type} with params={params}")
+            if not ZBRUSH_AVAILABLE:
+                raise RuntimeError("The ZBrush SDK is unavailable")
+            if cmd_type == "execute_python" and os.getenv("ZBRUSH_MCP_ALLOW_PYTHON") != "1":
+                raise PermissionError("Python execution disabled. Set ZBRUSH_MCP_ALLOW_PYTHON=1 before starting ZBrush to opt in.")
+            _log(f"Calling handler for {cmd_type}")
             result = handler(**params)
             _log(f"Handler for {cmd_type} returned")
             resp = {"status": "success", "result": result}
@@ -549,7 +600,7 @@ class ZBrushMCPBridge:
                 resp["id"] = req_id
             return resp
         except BaseException as e:
-            _log(f"Handler {cmd_type} raised: {e}\n{traceback.format_exc()}")
+            _log(f"Handler {cmd_type} raised {type(e).__name__}")
             resp = {"status": "error", "message": str(e)}
             if req_id is not None:
                 resp["id"] = req_id
@@ -559,6 +610,19 @@ class ZBrushMCPBridge:
     # Shared Helpers
     # =========================================================================
 
+    def _handle_multi_map_export(self, subtool_index: Optional[int] = None) -> Dict[str, Any]:
+        return self._with_subtool(
+            subtool_index, lambda: self._handle_press("ZPlugin:Multi Map Exporter:Create All Maps")
+        )
+
+    @staticmethod
+    def _select_checked(index: int) -> None:
+        if type(index) is not int or not 0 <= index < zbc.get_subtool_count():
+            raise IndexError(f"Invalid subtool index: {index}")
+        zbc.select_subtool(index)
+        if zbc.get_active_subtool_index() != index:
+            raise RuntimeError(f"ZBrush did not select subtool {index}")
+
     def _with_subtool(self, subtool_index: Optional[int], fn: Callable[[], Any]) -> Any:
         """Execute fn with subtool_index active, restoring the previous subtool."""
         if not ZBRUSH_AVAILABLE or subtool_index is None:
@@ -567,12 +631,12 @@ class ZBrushMCPBridge:
         switched = subtool_index != prev
         try:
             if switched:
-                zbc.select_subtool(subtool_index)
+                self._select_checked(subtool_index)
             return fn()
         finally:
             if switched:
                 try:
-                    zbc.select_subtool(prev)
+                    self._select_checked(prev)
                 except Exception:
                     pass
 
@@ -909,7 +973,7 @@ class ZBrushMCPBridge:
                     if not include_hidden and not visible:
                         continue
 
-                    zbc.select_subtool(i)
+                    self._select_checked(i)
                     name = self._get_current_subtool_name(i)
                     sdiv = 1
                     max_sdiv = 1
@@ -938,7 +1002,7 @@ class ZBrushMCPBridge:
                     subtools.append(st)
             finally:
                 try:
-                    zbc.select_subtool(active)
+                    self._select_checked(active)
                 except Exception:
                     pass
             return {"subtools": subtools, "active_index": active}
@@ -955,7 +1019,7 @@ class ZBrushMCPBridge:
                 count = zbc.get_subtool_count()
                 if index < 0 or index >= count:
                     raise IndexError(f"Subtool index {index} out of range (0..{count - 1})")
-                zbc.select_subtool(index)
+                self._select_checked(index)
                 return {"selected": index, "name": self._get_current_subtool_name(index)}
             if name is not None:
                 idx = -1
@@ -976,12 +1040,12 @@ class ZBrushMCPBridge:
                         prev = zbc.get_active_subtool_index()
                         try:
                             for i in range(count):
-                                zbc.select_subtool(i)
+                                self._select_checked(i)
                                 if self._get_current_subtool_name(i).lower() == target:
                                     return i
                         finally:
                             try:
-                                zbc.select_subtool(prev)
+                                self._select_checked(prev)
                             except Exception:
                                 pass
                         return -1
@@ -990,7 +1054,7 @@ class ZBrushMCPBridge:
 
                 if idx < 0:
                     raise ValueError(f"Subtool not found: {name}")
-                zbc.select_subtool(idx)
+                self._select_checked(idx)
                 return {"selected": idx, "name": self._get_current_subtool_name(idx)}
             raise ValueError("Either 'index' or 'name' must be provided")
         return {"selected": index if index is not None else name}
@@ -1033,9 +1097,12 @@ class ZBrushMCPBridge:
     ) -> Dict[str, Any]:
         if ZBRUSH_AVAILABLE:
             if source_index is not None:
-                zbc.select_subtool(source_index)
+                self._select_checked(source_index)
             zbc.press("Tool:SubTool:Duplicate")
-        return {"duplicated": True, "new_name": new_name}
+        result = {"duplicated": True}
+        if new_name:
+            result["note"] = "Duplicate created without renaming. Rename it in ZBrush."
+        return result
 
     def _handle_delete_subtool(
         self,
@@ -1044,7 +1111,7 @@ class ZBrushMCPBridge:
     ) -> Dict[str, Any]:
         if ZBRUSH_AVAILABLE:
             if index is not None:
-                zbc.select_subtool(index)
+                self._select_checked(index)
             zbc.press("Tool:SubTool:Delete")
         return {"deleted": True}
 
@@ -1070,7 +1137,9 @@ class ZBrushMCPBridge:
             raise ValueError("new_name must be non-empty")
         if ZBRUSH_AVAILABLE:
             if index is not None:
-                zbc.select_subtool(index)
+                self._select_checked(index)
+            if zbc.get_subtool_count() != 1:
+                raise NotImplementedError("Cannot safely rename individual subtools in a multi-subtool tool")
             zbc.set_tool_path(zbc.get_active_tool_index(), new_name)
             return {"renamed": new_name, "active_tool_path": zbc.get_active_tool_path()}
         return {"renamed": new_name}
@@ -1143,7 +1212,7 @@ class ZBrushMCPBridge:
     def _handle_solo_subtool(self, index: Optional[int] = None) -> Dict[str, Any]:
         if ZBRUSH_AVAILABLE:
             if index is not None:
-                zbc.select_subtool(index)
+                self._select_checked(index)
             zbc.set("Transform:Solo", 1)
         return {"soloed": True}
 
@@ -1736,7 +1805,9 @@ class ZBrushMCPBridge:
     # Masking Handlers
     # =========================================================================
 
-    def _handle_mask_all(self, subtool_index: Optional[int] = None, **kwargs) -> Dict[str, Any]:
+    def _handle_mask_all(self, subtool_index: Optional[int] = None, intensity: float = 1.0, **kwargs) -> Dict[str, Any]:
+        if intensity != 1.0:
+            raise ValueError("Only full mask intensity is supported")
         if ZBRUSH_AVAILABLE:
             return self._with_subtool(
                 subtool_index, lambda: (zbc.press("Tool:Masking:Mask All"), {"masked": True})[1]
@@ -1761,8 +1832,11 @@ class ZBrushMCPBridge:
         self,
         feature: str,
         subtool_index: Optional[int] = None,
+        intensity: float = 1.0,
         **kwargs,
     ) -> Dict[str, Any]:
+        if intensity != 1.0:
+            raise ValueError("Only full mask intensity is supported")
         feature_map = {
             "cavity": "Tool:Masking:Mask By Cavity",
             "peaks": "Tool:Masking:Mask Peaks And Valleys",
@@ -1909,8 +1983,11 @@ class ZBrushMCPBridge:
         self,
         color: Dict,
         subtool_index: Optional[int] = None,
+        fill_mode: str = "object",
         **kwargs,
     ) -> Dict[str, Any]:
+        if fill_mode != "object":
+            raise ValueError("Only object fill is supported")
         r, g, b = self._color_to_255(color)
         if ZBRUSH_AVAILABLE:
             def _fill() -> Dict[str, Any]:
@@ -2112,6 +2189,7 @@ class ZBrushMCPBridge:
         subtool_index: Optional[int] = None,
         subdiv_level: Optional[int] = None,
         export_all: bool = False,
+        overwrite: bool = False,
         **kwargs,
     ) -> Dict[str, Any]:
         fmt = str(format).lower()
@@ -2137,12 +2215,15 @@ class ZBrushMCPBridge:
         if parent:
             os.makedirs(parent, exist_ok=True)
 
+        before = os.stat(filepath) if os.path.isfile(filepath) else None
+        if before and not overwrite:
+            raise FileExistsError(f"Destination exists: {filepath}")
         prev_subtool = zbc.get_active_subtool_index()
         prev_sdiv: Optional[int] = None
         target_sdiv: Optional[int] = None
         try:
             if subtool_index is not None and subtool_index != prev_subtool:
-                zbc.select_subtool(subtool_index)
+                self._select_checked(subtool_index)
 
             if subdiv_level is not None and zbc.exists("Tool:Geometry:SDiv"):
                 prev_sdiv = int(zbc.get("Tool:Geometry:SDiv"))
@@ -2174,15 +2255,19 @@ class ZBrushMCPBridge:
                     pass
             if subtool_index is not None and subtool_index != prev_subtool:
                 try:
-                    zbc.select_subtool(prev_subtool)
+                    self._select_checked(prev_subtool)
                 except Exception:
                     pass
 
-        exists = os.path.exists(filepath)
+        if not os.path.isfile(filepath):
+            raise RuntimeError(f"Export produced no file at {filepath}")
+        after = os.stat(filepath)
+        if not after.st_size or (before and (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size)):
+            raise RuntimeError(f"Export produced an empty or unchanged file at {filepath}")
         return {
             "exported": filepath,
-            "exists": exists,
-            "file_size": os.path.getsize(filepath) if exists else 0,
+            "exists": True,
+            "file_size": after.st_size,
             "subdiv_exported": target_sdiv,
         }
 
@@ -2273,18 +2358,17 @@ class ZBrushMCPBridge:
             zbc.set_timeline_time(norm)
         return {"frame": frame, "normalized_time": norm}
 
-    def _handle_create_keyframe(self, frame: Optional[int] = None, **kwargs) -> Dict[str, Any]:
-        if ZBRUSH_AVAILABLE:
-            if frame is not None:
-                norm = max(0.0, min(1.0, float(frame) / 100.0))
-                zbc.new_keyframe(norm)
-            else:
-                zbc.new_keyframe(None)
+    def _handle_create_keyframe(
+        self, frame: Optional[int] = None, subtool_index: Optional[int] = None, **kwargs
+    ) -> Dict[str, Any]:
+        norm = None if frame is None else max(0.0, min(1.0, float(frame) / 100.0))
+        self._with_subtool(subtool_index, lambda: zbc.new_keyframe(norm))
         return {"created": True, "frame": frame}
 
-    def _handle_delete_keyframe(self, frame: int, **kwargs) -> Dict[str, Any]:
-        if ZBRUSH_AVAILABLE:
-            zbc.delete_keyframe(frame)
+    def _handle_delete_keyframe(
+        self, frame: int, subtool_index: Optional[int] = None, **kwargs
+    ) -> Dict[str, Any]:
+        self._with_subtool(subtool_index, lambda: zbc.delete_keyframe(frame))
         return {"deleted": frame}
 
     def _handle_render_turntable(
@@ -2369,21 +2453,15 @@ class ZBrushMCPBridge:
         skip_hidden: bool = True,
     ) -> List[int]:
         count = zbc.get_subtool_count()
-        indices = (
-            list(range(count))
-            if subtool_indices is None
-            else [i for i in subtool_indices if 0 <= i < count]
-        )
+        indices = list(range(count)) if subtool_indices is None else subtool_indices
+        if any(type(i) is not int or not 0 <= i < count for i in indices):
+            raise IndexError("Batch contains invalid subtool indices")
+        if len(set(indices)) != len(indices):
+            raise ValueError("Duplicate batch indices would repeat an operation")
         if not skip_hidden:
             return indices
-        visible_indices: List[int] = []
-        for i in indices:
-            try:
-                if bool(zbc.get_subtool_status(i) & 0x01):
-                    visible_indices.append(i)
-            except Exception:
-                visible_indices.append(i)
-        return visible_indices
+        # Resolve all visibility flags before making any changes.
+        return [i for i in indices if zbc.get_subtool_status(i) & 0x01]
 
     def _run_batch(
         self,
@@ -2404,7 +2482,7 @@ class ZBrushMCPBridge:
             try:
                 for idx in indices:
                     try:
-                        zbc.select_subtool(idx)
+                        self._select_checked(idx)
                         res = op(idx)
                         ok = res.pop("success", True)
                         results.append({"index": idx, "success": ok, **res})
@@ -2417,7 +2495,7 @@ class ZBrushMCPBridge:
                         results.append({"index": idx, "success": False, "error": str(e)})
             finally:
                 try:
-                    zbc.select_subtool(prev)
+                    self._select_checked(prev)
                 except Exception:
                     pass
             return {
@@ -2452,17 +2530,30 @@ class ZBrushMCPBridge:
         subtool_indices: Optional[List[int]] = None,
         skip_hidden: bool = True,
         name_prefix: str = "",
+        overwrite: bool = False,
         subdiv_level: Optional[int] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         os.makedirs(output_dir, exist_ok=True)
 
+        if any(c in name_prefix for c in "/\\:"):
+            raise ValueError("name_prefix must not contain path separators or drive letters")
+        used_names = set()
+
         def _export_one(idx: int) -> Dict[str, Any]:
             raw_name = self._get_current_subtool_name(idx)
             safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in raw_name)
-            out_path = os.path.join(output_dir, f"{name_prefix}{safe_name}.{format}")
+            stem = f"{name_prefix}{safe_name}" or f"subtool_{idx}"
+            filename = f"{stem}.{format}"
+            suffix = 2
+            while filename.casefold() in used_names:
+                filename = f"{stem}_{suffix}.{format}"
+                suffix += 1
+            used_names.add(filename.casefold())
+            out_path = os.path.join(output_dir, filename)
             res = self._handle_export_mesh(
                 filepath=out_path,
+                overwrite=overwrite,
                 format=format,
                 subtool_index=None,
                 subdiv_level=subdiv_level,
@@ -2606,5 +2697,5 @@ def start_bridge() -> ZBrushMCPBridge:
     return bridge
 
 
-if __name__ == "__main__" or ZBRUSH_AVAILABLE:
+if __name__ == "__main__" or (ZBRUSH_AVAILABLE and __name__ != "zbrush_mcp_batch"):
     _bridge = start_bridge()

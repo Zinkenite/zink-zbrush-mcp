@@ -2,6 +2,16 @@
 
 Model Context Protocol (MCP) server and ZBrush 2026 Python SDK bridge for AI-assisted 3D sculpting, scene inspection, lookdev export, and automation.
 
+## Upgrading from 1.x
+
+**Update the server and plugin together.** The socket protocol changed in 2.0. Back up your existing plugin and MCP configuration, close ZBrush, replace the plugin, then point the MCP client at the matching server checkout. Keep an existing startup loader if it already runs the plugin. Restart both processes and call `zbrush_get_info` to check that the bridge reports version 2.0.0. To roll back, restore both components.
+
+- Run both processes under the same Windows account. The plugin binds to IPv4 loopback and generates a new token on startup in `%LOCALAPPDATA%\ZBrushMCP\<port>.token`. The client reads it automatically. Other processes running as your account can also read it. Only connect trusted clients.
+- Python execution is disabled by default. To allow arbitrary Python code with your account's permissions, set `ZBRUSH_MCP_ALLOW_PYTHON=1` in **both** process environments before startup. The remaining tools can still edit projects, press buttons and write files.
+- Mesh and batch mesh exports refuse existing paths by default. Set `overwrite=true` to allow replacement. Multi Map Exporter uses this flag for dialog automation only. Use an empty, dedicated output directory because its generated filenames depend on plugin settings.
+- A lost reply or timeout can mean the edit finished. Inspect the scene before trying again. Only selected read-only queries reconnect and retry automatically.
+- Only full mask intensity and object fill are supported. Individual renames in multi-subtool tools are rejected. Duplicating with a requested name returns a note when manual renaming is needed.
+
 ## Architecture
 
 ```
@@ -11,13 +21,13 @@ Model Context Protocol (MCP) server and ZBrush 2026 Python SDK bridge for AI-ass
 └──────────────┘               └──────┬───────┘               └───────────────────────────┘
                                       │ Win32 PID-scoped dialog watcher
                                       ▼
-                        Unattended Multi Map Exporter / FBX / STL Save dialogs
+                        Assisted Multi Map Exporter / FBX / STL Save dialogs
 ```
 
-- **Main-thread Win32 `SetTimer` pump** (`zbrush_plugin/mcp_bridge.py`): Runs safely on ZBrush's UI thread without blocking ZBrush or spawning unsafe background SDK calls.
-- **Auto-reconnecting async `SocketBridge`** (`src/zbrush_mcp/modules/bridge.py`): Uses `asyncio.open_connection` with request ID correlation and transparent single-retry reconnect if ZBrush restarts.
-- **PID-scoped Win32 dialog automation** (`src/zbrush_mcp/win32_dialogs.py`): Automatically fills Save File and Overwrite prompts for blocking compiled plugins (`Multi Map Exporter`, `FBX ExportImport`, `3D Print Hub`).
-- **UI-flicker suppression**: Uses `zbc.freeze(...)` during multi-subtool inspection and batch loops.
+- ZBrush executes SDK calls on the main UI thread. A 50 ms Win32 timer handles nonblocking reads and writes. A long SDK operation can still block the UI.
+- Socket mode uses newline-delimited UTF-8 JSON with a request ID and session token, an 8 MiB frame limit and up to eight connections. The included plugin serves socket mode only. File mode needs a separate responder. Batch launch is experimental.
+- The Win32 watcher looks for English or French save and export dialogs owned by the reported ZBrush PID. It can miss localized or custom dialogs. Stay present for exports and avoid opening unrelated dialogs. Batch FBX and STL may require manual input.
+- For a custom port, set `ZBRUSH_MCP_PORT` in ZBrush and `ZBRUSH_PORT` in the MCP server to the same value.
 
 ---
 
@@ -40,6 +50,8 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+The optional `agent.py` harness also needs `requirements-agent.txt`.
+
 ### 2. Install the ZBrush 2026 bridge plugin
 
 Copy `zbrush_plugin/mcp_bridge.py` to ZBrush's `ZPlugs64` directory:
@@ -53,7 +65,7 @@ copy zbrush_plugin\mcp_bridge.py "C:\Users\Public\Documents\ZBrushData2026\ZStar
 Copy `zbrush_plugin/init_example.py` to your ZBrush 2026 user Python startup folder as `init.py`:
 
 ```powershell
-copy zbrush_plugin\init_example.py "%APPDATA%\Maxon\Maxon ZBrush 2026_<id>\Python\init.py"
+Copy-Item zbrush_plugin\init_example.py "$env:APPDATA\Maxon\Maxon ZBrush 2026_<id>\Python\init.py"
 ```
 
 When ZBrush starts, the bridge binds `localhost:9877` (port `9877` avoids colliding with Blender MCP on `9876`).
@@ -102,13 +114,15 @@ Add to your MCP configuration (`mcp_config.json`):
 
 ## Development & Tests
 
-Run the unit test suite (uses Python's built-in `unittest` with a mock ZBrush SDK and local loopback socket server):
+Run the test suite (uses Python's built-in `unittest` with a mock ZBrush SDK, local loopback sockets and an MCP stdio subprocess):
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
 ---
+
+Before release, run a live smoke test in a disposable project. Check the bridge version, inspect two subtools, hide one, capture the viewport, export the visible mesh to OBJ and verify selection and subdivision restoration. Try a second export to the same path and confirm it is refused. Check FBX, STL and Multi Map Exporter dialogs manually. Restart ZBrush and rerun `zbrush_get_info`.
 
 ## License
 

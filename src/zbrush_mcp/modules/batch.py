@@ -54,6 +54,7 @@ class BatchModule(BaseModule):
             "subtool_indices": request.subtool_indices,
             "skip_hidden": request.skip_hidden,
             "name_prefix": request.name_prefix,
+            "overwrite": request.overwrite,
             "subdiv_level": request.subdiv_level,
         })
         result = self._check_response(response, "Batch export")

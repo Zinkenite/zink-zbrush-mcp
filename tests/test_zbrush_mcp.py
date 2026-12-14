@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import struct
 import sys
 import tempfile
@@ -270,6 +271,89 @@ class TestBridgeHandlers(unittest.TestCase):
         self.p1.stop()
         self.p2.stop()
 
+    def test_unsupported_mask_and_fill_do_not_modify_the_scene(self):
+        with self.assertRaises(ValueError):
+            self.bridge._handle_mask_all(intensity=0.25)
+        with self.assertRaises(ValueError):
+            self.bridge._handle_mask_by_feature("border", intensity=0.25)
+        with self.assertRaises(ValueError):
+            self.bridge._handle_fill_color({}, fill_mode="mask")
+        self.assertFalse(self.fake_zbc.pressed)
+
+    def test_keyframe_targets_requested_subtool(self):
+        with patch.object(self.fake_zbc, "new_keyframe") as create:
+            create.side_effect = lambda t: self.assertEqual(self.fake_zbc.active_subtool, 1)
+            self.bridge._handle_create_keyframe(50, subtool_index=1)
+            create.assert_called_once_with(0.5)
+        self.assertEqual(self.fake_zbc.active_subtool, 0)
+
+    def test_selection_failure_prevents_delete(self):
+        with patch.object(self.fake_zbc, "select_subtool", return_value=None):
+            with self.assertRaises(RuntimeError):
+                self.bridge._handle_delete_subtool(index=1)
+        self.assertEqual(self.fake_zbc.pressed, [])
+
+    def test_batch_preflight_rejects_bad_targets_before_edit(self):
+        for indices in ([0, 0], [0, -1], [0, 2]):
+            with self.assertRaises((ValueError, IndexError)):
+                self.bridge._handle_batch_subdivide(subtool_indices=indices)
+        with patch.object(self.fake_zbc, "get_subtool_status", side_effect=[1, RuntimeError()]):
+            with self.assertRaises(RuntimeError):
+                self.bridge._handle_batch_subdivide()
+        self.assertEqual(self.fake_zbc.pressed, [])
+
+    def test_export_rejects_existing_or_stale_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "existing.obj"
+            path.write_text("original")
+            with self.assertRaises(FileExistsError):
+                self.bridge._handle_export_mesh(str(path))
+            with patch.object(self.fake_zbc, "press"):
+                with self.assertRaisesRegex(RuntimeError, "unchanged"):
+                    self.bridge._handle_export_mesh(str(path), overwrite=True)
+            self.assertEqual(path.read_text(), "original")
+
+    def test_batch_export_disambiguates_subtools(self):
+        self.fake_zbc.subtools[1]["name"] = "bust_LP"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.bridge._handle_batch_export(tmp, skip_hidden=False)
+            self.assertEqual(result["succeeded"], 2)
+            self.assertEqual(sorted(os.listdir(tmp)), ["bust_LP.obj", "bust_LP_2.obj"])
+            self.assertEqual(self.fake_zbc.active_subtool, 0)
+            with self.assertRaises(ValueError):
+                self.bridge._handle_batch_export(tmp, name_prefix="../")
+
+    def test_multi_map_restores_selection_on_exception(self):
+        with patch.object(self.fake_zbc, "press", side_effect=RuntimeError("cancelled")):
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                self.bridge._handle_multi_map_export(1)
+        self.assertEqual(self.fake_zbc.active_subtool, 0)
+
+    def test_python_disabled_even_for_raw_commands(self):
+        handler = MagicMock()
+        self.bridge._handlers["execute_python"] = handler
+        with patch.dict(os.environ, {"ZBRUSH_MCP_ALLOW_PYTHON": "0"}):
+            result = self.bridge._execute_command({"type": "execute_python"})
+        self.assertEqual(result["status"], "error")
+        handler.assert_not_called()
+
+    def test_bad_frames_never_dispatch(self):
+        for data in (b"[]\n", b"bad\n", b"\xff\n", b'{"id":"a","type":"undo"}\n',
+                     b'{"id":"a","type":"undo","token":"wrong"}\n', b"x" * 129):
+            client = MagicMock()
+            self.bridge._buffers[client] = bytearray(data)
+            with patch.object(mcp_bridge, "_MAX_FRAME", 128):
+                self.bridge._drain_client_buffer(client)
+            client.close.assert_called_once()
+        self.assertFalse(self.fake_zbc.pressed)
+
+    def test_overwrite_requires_requested_file(self):
+        from zbrush_mcp import win32_dialogs as dialogs
+        for text, expected in (("confirm save", False), ("replace other.obj", False),
+                               ("replace prefix-bust.obj", False), ("replace bust.obj?", True)):
+            with patch.object(dialogs, "_collect_dialog_body_text", return_value=text):
+                self.assertEqual(dialogs._is_overwrite_prompt(1, "bust.obj"), expected)
+
     def test_get_zbrush_info(self):
         res = self.bridge._handle_get_zbrush_info()
         self.assertEqual(res["version"], "2026.001")
@@ -380,7 +464,73 @@ class TestBridgeHandlers(unittest.TestCase):
         self.assertEqual(self.fake_zbc.pressed.count("Edit:Tool:Redo"), 1)
 
 
+class TestPluginTransport(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.plugin = mcp_bridge.ZBrushMCPBridge()
+        self.addCleanup(self.plugin.stop)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.setblocking(False)
+        self.plugin._server_socket = listener
+        self.port = listener.getsockname()[1]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.env = {"LOCALAPPDATA": tmp.name, "ZBRUSH_PORT": str(self.port),
+                    "ZBRUSH_MCP_ALLOW_PYTHON": "0"}
+        for ctx in (patch.dict(os.environ, self.env), patch.object(mcp_bridge, "ZBRUSH_AVAILABLE", True),
+                    patch.object(mcp_bridge, "zbc", FakeZBC())):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        mcp_bridge._publish_token(self.port, self.plugin._token)
+        self.task = asyncio.create_task(self.pump())
+
+    async def pump(self):
+        while True:
+            self.plugin._poll_once()
+            await asyncio.sleep(0.005)
+
+    async def asyncTearDown(self):
+        self.task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.task
+
+    async def test_real_socket_pump_and_token_rotation(self):
+        bridge = SocketBridge("127.0.0.1", self.port, timeout=3)
+        self.addAsyncCleanup(bridge.disconnect)
+        self.plugin._handlers["echo"] = lambda value: value
+        for value in ("sculpt" * 30000, "second session", 0):
+            self.plugin._token = os.urandom(32).hex()
+            mcp_bridge._publish_token(self.port, self.plugin._token)
+            reply = await bridge.send_command("echo", {"value": value})
+            self.assertEqual(reply["result"], value)
+
+    async def test_mcp_stdio_to_plugin(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        params = StdioServerParameters(
+            command=sys.executable, args=[str(REPO_ROOT / "mcp_server.py")], env=self.env
+        )
+        async with stdio_client(params) as streams:
+            async with ClientSession(*streams) as session:
+                await session.initialize()
+                names = {tool.name for tool in (await session.list_tools()).tools}
+                self.assertIn("zbrush_export_mesh", names)
+                self.assertNotIn("zbrush_execute_python", names)
+                reply = await session.call_tool("zbrush_get_info", {})
+                self.assertFalse(reply.isError, reply.content)
+                info = json.loads(reply.content[0].text)
+                self.assertTrue(info["is_connected"], info)
+                self.assertEqual(info["bridge_version"], mcp_bridge.BRIDGE_VERSION)
+
+
 class TestSocketBridgeAndServer(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        token = patch("zbrush_mcp.modules.bridge._session_token", return_value="a" * 64)
+        token.start()
+        self.addCleanup(token.stop)
+
     async def test_socket_bridge_request_matching_and_auto_reconnect(self):
         call_count = 0
         drop_first = True
@@ -417,6 +567,50 @@ class TestSocketBridgeAndServer(unittest.IsolatedAsyncioTestCase):
             await bridge.disconnect()
             server.close()
             await server.wait_closed()
+
+    async def test_lost_reply_never_replays_an_edit(self):
+        requests = []
+
+        async def drop_reply(reader, writer):
+            requests.append(json.loads(await reader.readline())["type"])
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(drop_reply, "127.0.0.1", 0) as server:
+            bridge = SocketBridge("127.0.0.1", server.sockets[0].getsockname()[1])
+            with self.assertRaises(BridgeError):
+                await bridge.send_command("delete_subtool")
+            self.assertEqual(requests, ["delete_subtool"])
+
+    async def test_cancellation_discards_stream(self):
+        received = asyncio.Event()
+
+        async def hang(reader, writer):
+            await reader.readline()
+            received.set()
+            await reader.read()
+            writer.close()
+
+        async with await asyncio.start_server(hang, "127.0.0.1", 0) as server:
+            bridge = SocketBridge("127.0.0.1", server.sockets[0].getsockname()[1])
+            task = asyncio.create_task(bridge.send_command("undo"))
+            await asyncio.wait_for(received.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(bridge.is_connected())
+
+    async def test_missing_response_id_is_an_error(self):
+        async def reply(reader, writer):
+            await reader.readline()
+            writer.write(b'{"status":"success"}\n')
+            await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_server(reply, "127.0.0.1", 0) as server:
+            bridge = SocketBridge("127.0.0.1", server.sockets[0].getsockname()[1])
+            with self.assertRaisesRegex(BridgeError, "response ID"):
+                await bridge.send_command("undo")
 
     async def test_socket_bridge_timeout(self):
         async def slow_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):

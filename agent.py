@@ -17,6 +17,7 @@ Environment Variables:
 """
 
 import argparse
+import sys
 import asyncio
 import os
 import traceback
@@ -218,6 +219,7 @@ async def main():
     # MCP environment variables for ZBrush connection
     mcp_env = {
         "ZBRUSH_BRIDGE_MODE": os.getenv("ZBRUSH_BRIDGE_MODE", "socket"),
+        "ZBRUSH_MCP_ALLOW_PYTHON": os.getenv("ZBRUSH_MCP_ALLOW_PYTHON", "0"),
         "ZBRUSH_HOST": os.getenv("ZBRUSH_HOST", "localhost"),
         "ZBRUSH_PORT": os.getenv("ZBRUSH_PORT", "9877"),
         "ZBRUSH_FILE_DIR": os.getenv("ZBRUSH_FILE_DIR", ""),
@@ -227,7 +229,7 @@ async def main():
 
     # Set up MCP Server
     mcp_servers = [
-        MCPServerStdio("python", ["./mcp_server.py"], env=mcp_env),
+        MCPServerStdio(sys.executable, [os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_server.py")], env=mcp_env),
     ]
 
     # Load agent prompt

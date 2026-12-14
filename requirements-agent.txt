@@ -1,0 +1,6 @@
+# Optional interactive agent.py harness
+-r requirements.txt
+pydantic-ai>=0.1.0
+openai>=1.0.0
+python-dotenv>=1.0.0
+logfire>=0.1.0

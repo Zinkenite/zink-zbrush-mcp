@@ -13,7 +13,9 @@ Environment Variables:
     ZBRUSH_PATH: Path to ZBrush executable (for batch mode)
 """
 
+import asyncio
 import logging
+from functools import wraps
 import os
 import tempfile
 import threading
@@ -303,7 +305,7 @@ class ZBrushZRemesherRequest(BaseModel):
 class ZBrushMaskAllRequest(BaseModel):
     """Request to mask entire mesh."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
-    intensity: float = Field(1.0, ge=0.0, le=1.0, description="Mask intensity")
+    intensity: float = Field(1.0, ge=1.0, le=1.0, description="Only full mask intensity is supported")
 
 
 class ZBrushClearMaskRequest(BaseModel):
@@ -322,7 +324,7 @@ class ZBrushMaskByFeatureRequest(BaseModel):
     feature: Literal["cavity", "peaks", "border", "smoothness", "intensity", "noise"] = Field(
         ..., description="Feature type to mask"
     )
-    intensity: float = Field(1.0, ge=0.0, le=1.0, description="Mask intensity")
+    intensity: float = Field(1.0, ge=1.0, le=1.0, description="Only full mask intensity is supported")
 
 
 class ZBrushBlurMaskRequest(BaseModel):
@@ -349,7 +351,7 @@ class ZBrushFillColorRequest(BaseModel):
     """Request to fill with color."""
     color: ZBrushColor = Field(..., description="Color to fill")
     subtool_index: Optional[int] = Field(None, description="Subtool index")
-    fill_mode: Literal["object", "mask", "visible"] = Field("object", description="Fill mode")
+    fill_mode: Literal["object"] = Field("object", description="Fill mode")
 
 
 class ZBrushGenerateMapRequest(BaseModel):
@@ -390,6 +392,7 @@ class ZBrushExportMeshRequest(BaseModel):
     subtool_index: Optional[int] = Field(None, description="Subtool to export (None=current)")
     subdiv_level: Optional[int] = Field(None, description="Subdivision level to export (1=lowest, -1=highest)")
     export_all: bool = Field(False, description="Export all subtools (FBX only)")
+    overwrite: bool = Field(False, description="Allow replacing the requested mesh file")
 
 
 # Timeline Models
@@ -426,6 +429,7 @@ class ZBrushBatchExportRequest(BaseModel):
     format: Literal["obj", "fbx", "stl"] = Field("obj", description="Format")
     subtool_indices: Optional[List[int]] = Field(None, description="Indices to export")
     skip_hidden: bool = Field(True, description="Skip hidden subtools")
+    overwrite: bool = False
     name_prefix: str = Field("", description="Prefix for exported filenames")
     subdiv_level: Optional[int] = Field(None, description="Subdivision level to export (1=lowest, -1=highest)")
 
@@ -461,12 +465,10 @@ async def lifespan(server: FastMCP) -> AsyncIterator[MCPContext]:
     logger.info(f"ZBrush MCP server starting with bridge mode: {client.config.bridge_mode}")
     
     try:
-        await client.connect()
-        logger.info("Connected to ZBrush")
-        yield MCPContext(client=client)
-    except Exception as e:
-        logger.error(f"Failed to connect to ZBrush: {e}")
-        # Yield anyway so tools can provide helpful error messages
+        try:
+            await client.connect()
+        except Exception as exc:
+            logger.warning("ZBrush unavailable at startup: %s", exc)
         yield MCPContext(client=client)
     finally:
         await client.disconnect()
@@ -645,7 +647,7 @@ async def zbrush_duplicate_subtool(request: ZBrushDuplicateSubtoolRequest, ctx: 
             source_index=request.source_index,
             new_name=request.new_name,
         ))
-        return {"success": result.success, "message": result.message}
+        return {"success": result.success, "message": result.message, **(result.data or {})}
     except Exception as e:
         logger.error(f"Failed to duplicate subtool: {e}")
         return {"success": False, "error": str(e)}
@@ -1251,7 +1253,20 @@ async def zbrush_see_viewport(request: ZBrushCaptureViewportRequest, ctx: Contex
         raise RuntimeError(f"Failed to capture viewport: {e}")
 
 
+_dialog_lock = asyncio.Lock()
+
+
+def _exclusive_export(fn):
+    """Only one watcher may submit dialogs for this MCP server at a time."""
+    @wraps(fn)
+    async def wrapped(*args, **kwargs):
+        async with _dialog_lock:
+            return await fn(*args, **kwargs)
+    return wrapped
+
+
 @mcp.tool()
+@_exclusive_export
 async def zbrush_export_mesh(request: ZBrushExportMeshRequest, ctx: Context) -> dict:
     """Export mesh to file (OBJ, FBX, or STL)."""
     client = ctx.request_context.lifespan_context.client
@@ -1264,23 +1279,26 @@ async def zbrush_export_mesh(request: ZBrushExportMeshRequest, ctx: Context) -> 
             "fbx": ExportFormat.FBX,
             "stl": ExportFormat.STL,
         }
+        if not request.overwrite and os.path.exists(request.filepath):
+            return {"success": False, "error": "Destination exists. Set overwrite=true to replace it."}
         if request.format in ("fbx", "stl"):
             info = await client.get_info()
             zbrush_pid = info.pid or 0
             if zbrush_pid:
                 watcher_thread = threading.Thread(
                     target=auto_fill_zbrush_save_dialog,
-                    args=(zbrush_pid, request.filepath, True, stop_event, dialog_stats),
+                    args=(zbrush_pid, os.path.abspath(request.filepath), request.overwrite, stop_event, dialog_stats),
                     daemon=True,
                 )
                 watcher_thread.start()
 
         result = await client.render.export_mesh(ExportMeshRequest(
-            filepath=request.filepath,
+            filepath=os.path.abspath(request.filepath),
             format=format_map[request.format],
             subtool_index=request.subtool_index,
             subdiv_level=request.subdiv_level,
             export_all=request.export_all,
+            overwrite=request.overwrite,
         ))
         out = {"success": result.success, "message": result.message, **(result.data or {})}
         if dialog_stats.get("save_dialogs_handled") or dialog_stats.get("overwrite_dialogs_handled"):
@@ -1389,6 +1407,7 @@ async def zbrush_batch_decimate(request: ZBrushBatchDecimateRequest, ctx: Contex
 
 
 @mcp.tool()
+@_exclusive_export
 async def zbrush_batch_export(request: ZBrushBatchExportRequest, ctx: Context) -> dict:
     """Export multiple subtools at once."""
     client = ctx.request_context.lifespan_context.client
@@ -1404,6 +1423,7 @@ async def zbrush_batch_export(request: ZBrushBatchExportRequest, ctx: Context) -
             subtool_indices=request.subtool_indices,
             skip_hidden=request.skip_hidden,
             name_prefix=request.name_prefix,
+            overwrite=request.overwrite,
             subdiv_level=request.subdiv_level,
         ))
         return {
@@ -1544,7 +1564,6 @@ async def zbrush_set_subdiv(
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
 async def zbrush_execute_python(
     code: str,
     return_expression: Optional[str] = None,
@@ -1567,11 +1586,16 @@ async def zbrush_execute_python(
         return {"executed": False, "error": str(e)}
 
 
+if os.getenv("ZBRUSH_MCP_ALLOW_PYTHON") == "1":
+    mcp.tool()(zbrush_execute_python)
+
+
 @mcp.tool()
+@_exclusive_export
 async def zbrush_multi_map_export(
     output_filepath: str,
     subtool_index: Optional[int] = None,
-    overwrite: bool = True,
+    overwrite: bool = False,
     timeout: float = 300.0,
     ctx: Context = None,
 ) -> dict:
@@ -1580,11 +1604,11 @@ async def zbrush_multi_map_export(
     Automatically fills ZBrush's modal Save File / Overwrite dialogs scoped to ZBrush's PID.
     """
     client = ctx.request_context.lifespan_context.client
-    out_dir = os.path.dirname(os.path.abspath(output_filepath))
+    output_filepath = os.path.abspath(output_filepath)
+    out_dir = os.path.dirname(output_filepath)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    prev_subtool: Optional[int] = None
     stop_event = threading.Event()
     dialog_stats: dict = {}
     watcher_thread: Optional[threading.Thread] = None
@@ -1594,12 +1618,6 @@ async def zbrush_multi_map_export(
         zbrush_pid = info.pid or 0
         if not zbrush_pid:
             return {"success": False, "error": "ZBrush bridge did not report PID; reload mcp_bridge.py in ZBrush."}
-
-        if subtool_index is not None:
-            active_resp = await client.execute_raw("get_active_subtool")
-            prev_subtool = active_resp.get("result", {}).get("index")
-            if prev_subtool != subtool_index:
-                await client.execute_raw("select_subtool", {"index": subtool_index})
 
         before_snapshot: dict = {}
         if out_dir and os.path.isdir(out_dir):
@@ -1616,8 +1634,8 @@ async def zbrush_multi_map_export(
         watcher_thread.start()
 
         press_resp = await client.execute_raw(
-            "press",
-            {"path": "ZPlugin:Multi Map Exporter:Create All Maps"},
+            "multi_map_export",
+            {"subtool_index": subtool_index},
             timeout=timeout,
         )
         if press_resp.get("status") == "error":
@@ -1633,7 +1651,7 @@ async def zbrush_multi_map_export(
                 if entry.is_file():
                     st = entry.stat()
                     prev_meta = before_snapshot.get(entry.name)
-                    if prev_meta is None or (st.st_mtime_ns, st.st_size) != prev_meta:
+                    if st.st_size and (prev_meta is None or (st.st_mtime_ns, st.st_size) != prev_meta):
                         exported_files.append({
                             "name": entry.name,
                             "path": entry.path,
@@ -1641,7 +1659,8 @@ async def zbrush_multi_map_export(
                         })
 
         return {
-            "success": True,
+            "success": bool(exported_files),
+            **({} if exported_files else {"error": "No new or modified output files detected"}),
             "output_dir": out_dir,
             "exported_files": exported_files,
             "dialog_stats": dialog_stats,
@@ -1653,16 +1672,7 @@ async def zbrush_multi_map_export(
         stop_event.set()
         if watcher_thread is not None:
             watcher_thread.join(timeout=2.0)
-        if prev_subtool is not None and subtool_index is not None and prev_subtool != subtool_index:
-            try:
-                await client.execute_raw("select_subtool", {"index": prev_subtool})
-            except Exception:
-                pass
 
-
-# =============================================================================
-# Pipeline, Camera & History Convenience Tools
-# =============================================================================
 
 @mcp.tool()
 async def zbrush_undo(steps: int = 1, ctx: Context = None) -> dict:

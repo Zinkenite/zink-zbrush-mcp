@@ -9,7 +9,6 @@ Supports multiple communication modes:
 import asyncio
 import json
 import os
-import subprocess
 import tempfile
 import time
 import uuid
@@ -49,11 +48,29 @@ class ZBrushBridge(ABC):
         """Check if connection is active."""
 
 
+# Keep in sync with the standalone plugin. Only retry known read-only commands.
+_MAX_FRAME = 8 * 1024 * 1024
+_RETRYABLE = frozenset({"ping", "get_zbrush_info", "get_document_info", "get_active_subtool"})
+
+
+def _session_token(port: int) -> str:
+    try:
+        path = Path(os.environ["LOCALAPPDATA"]) / "ZBrushMCP" / f"{port}.token"
+        token = path.read_text(encoding="ascii").strip()
+        if len(token) != 64:
+            raise ValueError("Invalid session token")
+        return token
+    except (KeyError, OSError, ValueError) as exc:
+        raise BridgeError("Start ZBrush with the matching bridge plugin under this Windows account") from exc
+
+
 class SocketBridge(ZBrushBridge):
     """Async TCP socket communication with the ZBrush bridge plugin."""
 
     def __init__(self, host: str = "localhost", port: int = 9877, timeout: float = 60.0):
-        self.host = host
+        if host not in ("localhost", "127.0.0.1"):
+            raise BridgeError("The ZBrush bridge only supports local connections")
+        self.host = "127.0.0.1"
         self.port = port
         self.timeout = timeout
         self._reader: Optional[asyncio.StreamReader] = None
@@ -66,7 +83,7 @@ class SocketBridge(ZBrushBridge):
         await self._close_stream()
         try:
             self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
+                asyncio.open_connection(self.host, self.port, limit=_MAX_FRAME),
                 timeout=min(self.timeout, 10.0),
             )
             self._connected = True
@@ -90,68 +107,37 @@ class SocketBridge(ZBrushBridge):
         """Close socket connection."""
         await self._close_stream()
 
-    async def _send_once(
-        self,
-        command_type: str,
-        params: Dict[str, Any],
-        effective_timeout: float,
-    ) -> Dict[str, Any]:
-        if not self._connected or self._reader is None or self._writer is None:
+    async def _exchange(self, command_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.is_connected():
             await self.connect()
 
         assert self._reader is not None and self._writer is not None
         request_id = uuid.uuid4().hex
         command = {
             "id": request_id,
+            "token": _session_token(self.port),
             "type": command_type,
             "params": params,
         }
-        message = (json.dumps(command) + "\n").encode("utf-8")
-
-        self._writer.write(message)
-        await asyncio.wait_for(self._writer.drain(), timeout=effective_timeout)
-
-        decoder = json.JSONDecoder()
-        response_buffer = ""
-        deadline = time.monotonic() + effective_timeout
+        message = json.dumps(command, allow_nan=False).encode("utf-8")
+        if len(message) > _MAX_FRAME:
+            raise BridgeError("ZBrush command exceeds the 8 MiB limit")
+        self._writer.write(message + b"\n")
+        await self._writer.drain()
 
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise asyncio.TimeoutError()
-
-            chunk = await asyncio.wait_for(self._reader.read(65536), timeout=remaining)
-            if not chunk:
-                raise EOFError("Connection closed before complete response")
-
-            response_buffer += chunk.decode("utf-8", errors="replace")
-
-            while response_buffer:
-                if "\n" in response_buffer:
-                    line, rest = response_buffer.split("\n", 1)
-                    line = line.strip()
-                    if not line:
-                        response_buffer = rest
-                        continue
-                    try:
-                        response = json.loads(line)
-                        response_buffer = rest
-                    except json.JSONDecodeError:
-                        break
-                else:
-                    stripped = response_buffer.lstrip()
-                    if not stripped:
-                        response_buffer = ""
-                        break
-                    try:
-                        response, end_idx = decoder.raw_decode(stripped)
-                        response_buffer = stripped[end_idx:].lstrip()
-                    except json.JSONDecodeError:
-                        break
-
-                resp_id = response.get("id")
-                if resp_id is None or resp_id == request_id:
-                    return response
+            try:
+                line = await self._reader.readuntil(b"\n")
+            except asyncio.IncompleteReadError as exc:
+                raise EOFError("Connection closed before complete response") from exc
+            response = json.loads(line.decode("utf-8"))
+            if not isinstance(response, dict) or not isinstance(response.get("id"), str):
+                raise ValueError("Missing ZBrush response ID")
+            if response["id"] != request_id:
+                continue
+            if response.get("status") not in ("success", "error"):
+                raise ValueError("Invalid ZBrush response status")
+            return response
 
     async def send_command(
         self,
@@ -159,40 +145,41 @@ class SocketBridge(ZBrushBridge):
         params: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Send command over socket, transparently reconnecting once on stale socket."""
-        effective_timeout = float(timeout) if timeout is not None else self.timeout
-        payload = params or {}
-
+        """Serialize requests and never replay edits after an ambiguous failure."""
+        budget = float(timeout) if timeout is not None else self.timeout
         async with self._lock:
+            deadline = time.monotonic() + budget
             for attempt in range(2):
                 try:
-                    return await self._send_once(command_type, payload, effective_timeout)
-                except asyncio.TimeoutError:
+                    return await asyncio.wait_for(
+                        self._exchange(command_type, params or {}), deadline - time.monotonic()
+                    )
+                except asyncio.CancelledError:
+                    await self._close_stream()
+                    raise
+                except asyncio.TimeoutError as exc:
                     await self._close_stream()
                     raise BridgeError(
-                        f"Command '{command_type}' timed out after {effective_timeout}s"
-                    )
-                except (ConnectionResetError, BrokenPipeError, EOFError, OSError) as e:
-                    await self._close_stream()
-                    if attempt == 0:
-                        try:
-                            await self.connect()
-                            continue
-                        except BridgeError:
-                            pass
-                    raise BridgeError(f"Command '{command_type}' failed: {e}")
+                        f"Command '{command_type}' timed out after {budget}s. "
+                        "It may still finish in ZBrush. Check before retrying."
+                    ) from exc
                 except BridgeError:
-                    raise
-                except Exception as e:
                     await self._close_stream()
-                    raise BridgeError(f"Command '{command_type}' failed: {e}")
-
-        raise BridgeError(f"Command '{command_type}' failed after reconnect")
+                    raise
+                except Exception as exc:
+                    await self._close_stream()
+                    if attempt == 0 and command_type in _RETRYABLE and isinstance(exc, (EOFError, OSError)):
+                        continue
+                    raise BridgeError(
+                        f"Command '{command_type}' failed: {exc}. Check ZBrush before retrying."
+                    ) from exc
 
     def is_connected(self) -> bool:
         """Check if socket is connected."""
         return (
             self._connected
+            and self._reader is not None
+            and not self._reader.at_eof()
             and self._writer is not None
             and not self._writer.is_closing()
         )
@@ -371,14 +358,15 @@ class BatchBridge(ZBrushBridge):
                 "-batch",
                 "-script",
                 str(script_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
             )
 
             try:
                 await asyncio.wait_for(process.wait(), timeout=effective_timeout)
             except asyncio.TimeoutError:
                 process.kill()
+                await process.wait()
                 raise BridgeError(f"Command '{command_type}' timed out after {effective_timeout}s")
 
             if result_path.exists():
@@ -401,10 +389,10 @@ import importlib.util
 import json
 
 def execute_command():
-    command = {{"id": "batch", "type": {repr(command_type)}, "params": {json.dumps(params)}}}
+    command = {{"id": "batch", "type": {repr(command_type)}, "params": json.loads({json.dumps(params)!r})}}
     result_path = {repr(result_path)}
     try:
-        spec = importlib.util.spec_from_file_location("zbrush_mcp_bridge", {repr(bridge_file)})
+        spec = importlib.util.spec_from_file_location("zbrush_mcp_batch", {repr(bridge_file)})
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         bridge = mod.ZBrushMCPBridge()

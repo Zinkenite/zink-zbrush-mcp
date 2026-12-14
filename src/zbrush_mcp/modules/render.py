@@ -18,25 +18,16 @@ from .base import BaseModule
 
 
 def _resize_png_bytes(image_bytes: bytes, max_size: int) -> bytes:
-    """Resize PNG bytes down to fit within (max_size, max_size) if Pillow is available."""
-    if max_size <= 0:
-        return image_bytes
-    try:
-        from PIL import Image as PILImage
-    except ImportError:
-        return image_bytes
+    """Reject invalid captures and return a bounded PNG."""
+    from PIL import Image
 
-    try:
-        with PILImage.open(io.BytesIO(image_bytes)) as img:
-            w, h = img.size
-            if w <= max_size and h <= max_size:
-                return image_bytes
-            img.thumbnail((max_size, max_size), PILImage.Resampling.LANCZOS)
-            out = io.BytesIO()
-            img.save(out, format="PNG")
-            return out.getvalue()
-    except Exception:
-        return image_bytes
+    if max_size <= 0:
+        raise ValueError("max_size must be positive")
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.convert("RGBA").save(out, format="PNG")
+        return out.getvalue()
 
 
 class RenderModule(BaseModule):
@@ -73,21 +64,34 @@ class RenderModule(BaseModule):
         Returns:
             Export result with image info
         """
+        path = os.path.abspath(request.filepath)
+        formats = {"jpeg": "jpg", "tiff": "tif"}
+        extension = os.path.splitext(path)[1].lower().lstrip(".")
+        if formats.get(extension, extension) != request.format.value:
+            raise ValueError("Viewport file extension must match the requested format")
+        if request.max_size is not None and request.format != ImageFormat.PNG:
+            raise ValueError("Viewport resizing requires PNG")
+        before = os.stat(path) if os.path.isfile(path) else None
         response = await self._send("export_viewport", {
-            "filepath": request.filepath,
-            "format": request.format.value,
+            "filepath": path,
             "render_bpr": request.render_bpr,
-            "max_size": request.max_size,
         })
         result = self._check_response(response, "Export viewport")
+        after = os.stat(path)
+        if not after.st_size or (before and (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size)):
+            raise RuntimeError("Viewport export produced an empty or unchanged file")
+        width, height = result.get("width", 0), result.get("height", 0)
+        if request.max_size is not None:
+            from PIL import Image
+
+            with Image.open(path) as img:
+                img.thumbnail((request.max_size, request.max_size), Image.Resampling.LANCZOS)
+                width, height = img.size
+                img.save(path, format="PNG")
         return ViewportImageResponse(
-            success=True,
-            width=result.get("width", 0),
-            height=result.get("height", 0),
-            filepath=request.filepath,
-            format=request.format,
+            success=True, width=width, height=height, filepath=path, format=request.format
         )
-    
+
     async def capture_viewport(self, max_size: int = 800, render_bpr: bool = False) -> bytes:
         """Capture viewport and return PNG image bytes.
         
@@ -101,33 +105,17 @@ class RenderModule(BaseModule):
         Returns:
             PNG image bytes
         """
-        temp_dir = tempfile.gettempdir()
-        temp_path = os.path.join(temp_dir, f"zbrush_viewport_{os.getpid()}.png")
-        
-        try:
+        with tempfile.TemporaryDirectory(prefix="zbrush_viewport_") as temp_dir:
+            temp_path = os.path.join(temp_dir, "capture.png")
             response = await self._send("capture_viewport", {
                 "filepath": temp_path,
-                "format": "png",
                 "max_size": max_size,
                 "render_bpr": render_bpr,
             })
             self._check_response(response, "Capture viewport")
-            
-            if not os.path.exists(temp_path):
-                raise RuntimeError("Viewport capture file was not created")
-            
             with open(temp_path, "rb") as f:
-                image_bytes = f.read()
-            
-            return _resize_png_bytes(image_bytes, max_size)
-            
-        finally:
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
-    
+                return _resize_png_bytes(f.read(), max_size)
+
     async def export_mesh(self, request: ExportMeshRequest) -> ZBrushResponse:
         """Export mesh to file.
         
@@ -143,6 +131,7 @@ class RenderModule(BaseModule):
             "subtool_index": request.subtool_index,
             "subdiv_level": request.subdiv_level,
             "export_all": request.export_all,
+            "overwrite": request.overwrite,
             "include_polypaint": request.include_polypaint,
             "include_uvs": request.include_uvs,
         })

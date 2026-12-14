@@ -6,10 +6,9 @@ import ctypes
 import ctypes.wintypes as wintypes
 import os
 import threading
-import time
+import re
 from typing import Any, Dict, List, Set
 
-_WM_COMMAND = 0x0111
 _WM_SETTEXT = 0x000C
 _BM_CLICK = 0x00F5
 _IDOK = 1
@@ -17,7 +16,8 @@ _IDYES = 6
 _SMTO_ABORTIFHUNG = 0x0002
 _MSG_TIMEOUT_MS = 2000
 
-_OVERWRITE_KEYWORDS = ("confirm", "replace", "overwrite", "already exist")
+_OVERWRITE_KEYWORDS = ("replace", "overwrite", "already exist", "remplacer", "existe déjà")
+_SAVE_TITLES = ("save", "export", "enregistrer", "exporter")
 
 if os.name == "nt":
     _user32 = ctypes.windll.user32
@@ -92,7 +92,7 @@ def _send_msg_timeout(hwnd: int, msg: int, wparam: int, lparam: int) -> bool:
         _MSG_TIMEOUT_MS,
         ctypes.byref(result),
     )
-    return bool(ok)
+    return bool(ok) and (msg != _WM_SETTEXT or bool(result.value))
 
 
 def _find_zbrush_dialogs(zbrush_pid: int) -> List[int]:
@@ -128,9 +128,12 @@ def _collect_dialog_body_text(dialog_hwnd: int) -> str:
     return " ".join(parts).lower()
 
 
-def _is_overwrite_prompt(dialog_hwnd: int) -> bool:
+def _is_overwrite_prompt(dialog_hwnd: int, filepath: str) -> bool:
     body = _collect_dialog_body_text(dialog_hwnd)
-    return any(kw in body for kw in _OVERWRITE_KEYWORDS)
+    name = os.path.basename(filepath).lower()
+    return bool(name and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", body)) and any(
+        kw in body for kw in _OVERWRITE_KEYWORDS
+    )
 
 
 def _find_save_filename_edit(dialog_hwnd: int) -> int:
@@ -153,8 +156,7 @@ def _find_save_filename_edit(dialog_hwnd: int) -> int:
             if edit:
                 return int(edit)
 
-    direct_edit = _user32.FindWindowExW(dialog_hwnd, None, "Edit", None)
-    return int(direct_edit) if direct_edit else 0
+    return 0
 
 
 def auto_fill_zbrush_save_dialog(
@@ -184,38 +186,37 @@ def auto_fill_zbrush_save_dialog(
     while not stop_event.is_set():
         try:
             for hwnd in _find_zbrush_dialogs(zbrush_pid):
-                if hwnd in handled_hwnds:
+                if stop_event.is_set() or hwnd in handled_hwnds:
                     continue
 
                 title = _get_window_text(hwnd)
                 edit_hwnd = _find_save_filename_edit(hwnd)
                 ok_btn = int(_user32.GetDlgItem(hwnd, _IDOK) or 0)
 
-                if edit_hwnd and ok_btn:
+                if (edit_hwnd and ok_btn and not stats["save_dialogs_handled"]
+                        and title.casefold().startswith(_SAVE_TITLES)):
                     text_buf = ctypes.create_unicode_buffer(norm_path)
-                    _send_msg_timeout(
+                    if not _send_msg_timeout(
                         edit_hwnd,
                         _WM_SETTEXT,
                         0,
                         ctypes.cast(text_buf, ctypes.c_void_p).value or 0,
-                    )
-                    time.sleep(0.1)
-                    _send_msg_timeout(hwnd, _WM_COMMAND, _IDOK, ok_btn)
-                    if _user32.IsWindowVisible(hwnd):
-                        _user32.PostMessageW(ok_btn, _BM_CLICK, 0, 0)
-
+                    ):
+                        continue
+                    if stop_event.wait(0.1):
+                        return stats
+                    if not _user32.PostMessageW(ok_btn, _BM_CLICK, 0, 0):
+                        continue
                     handled_hwnds.add(hwnd)
                     stats["save_dialogs_handled"] += 1
                     stats["titles"].append(title)
                     continue
 
-                if overwrite and not _user32.FindWindowExW(hwnd, None, "ComboBoxEx32", None):
+                if overwrite and stats["save_dialogs_handled"] and not stats["overwrite_dialogs_handled"] and not edit_hwnd:
                     yes_btn = int(_user32.GetDlgItem(hwnd, _IDYES) or 0)
-                    if yes_btn and _is_overwrite_prompt(hwnd):
-                        _send_msg_timeout(hwnd, _WM_COMMAND, _IDYES, yes_btn)
-                        if _user32.IsWindowVisible(hwnd):
-                            _user32.PostMessageW(yes_btn, _BM_CLICK, 0, 0)
-
+                    if yes_btn and _is_overwrite_prompt(hwnd, norm_path) and not stop_event.is_set():
+                        if not _user32.PostMessageW(yes_btn, _BM_CLICK, 0, 0):
+                            continue
                         handled_hwnds.add(hwnd)
                         stats["overwrite_dialogs_handled"] += 1
                         stats["titles"].append(title)

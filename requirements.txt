@@ -1,18 +1,4 @@
-# ZBrush MCP Server Dependencies
-
-# Core
-pydantic>=2.0.0
-httpx>=0.24.0
-Pillow>=10.0.0
-
-# MCP Server
-mcp>=1.0.0
-fastmcp>=0.1.0
-
-# Agent (for testing)
-pydantic-ai>=0.1.0
-openai>=1.0.0
-python-dotenv>=1.0.0
-
-# Optional: Logging
-logfire>=0.1.0
+# MCP server (the official SDK includes mcp.server.fastmcp)
+mcp>=1.12,<2
+pydantic>=2,<3
+Pillow>=10

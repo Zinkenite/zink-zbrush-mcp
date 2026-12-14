@@ -354,7 +354,7 @@ class ZRemesherRequest(BaseModel):
 class MaskAllRequest(BaseModel):
     """Request to mask entire mesh."""
     subtool_index: Optional[int] = Field(None, description="Subtool index (None=current)")
-    intensity: float = Field(1.0, ge=0.0, le=1.0, description="Mask intensity")
+    intensity: float = Field(1.0, ge=1.0, le=1.0, description="Only full mask intensity is supported")
 
 
 class ClearMaskRequest(BaseModel):
@@ -373,7 +373,7 @@ class MaskByFeatureRequest(BaseModel):
     feature: Literal["cavity", "peaks", "border", "smoothness", "intensity", "noise"] = Field(
         ..., description="Feature type to mask"
     )
-    intensity: float = Field(1.0, ge=0.0, le=1.0, description="Mask intensity")
+    intensity: float = Field(1.0, ge=1.0, le=1.0, description="Only full mask intensity is supported")
 
 
 class BlurMaskRequest(BaseModel):
@@ -414,7 +414,7 @@ class FillColorRequest(BaseModel):
     """Request to fill with color (polypaint)."""
     color: Color = Field(..., description="Color to fill with")
     subtool_index: Optional[int] = Field(None, description="Subtool index (None=current)")
-    fill_mode: Literal["object", "mask", "visible"] = Field(
+    fill_mode: Literal["object"] = Field(
         "object", description="What to fill"
     )
 
@@ -470,6 +470,7 @@ class ExportMeshRequest(BaseModel):
     format: ExportFormat = Field(ExportFormat.OBJ, description="Export format")
     subtool_index: Optional[int] = Field(None, description="Subtool to export (None=current)")
     subdiv_level: Optional[int] = Field(None, description="Subdivision level to export (1=lowest, -1=highest)")
+    overwrite: bool = False
     export_all: bool = Field(False, description="Export all subtools")
     include_polypaint: bool = Field(True, description="Include vertex colors")
     include_uvs: bool = Field(True, description="Include UV coordinates")
@@ -529,6 +530,7 @@ class BatchExportRequest(BaseModel):
     format: ExportFormat = Field(ExportFormat.OBJ, description="Export format")
     subtool_indices: Optional[List[int]] = Field(None, description="Indices to export (None=all)")
     skip_hidden: bool = Field(True, description="Skip hidden subtools")
+    overwrite: bool = False
     name_prefix: str = Field("", description="Prefix for filenames")
     subdiv_level: Optional[int] = Field(None, description="Subdivision level to export (1=lowest, -1=highest)")
 
