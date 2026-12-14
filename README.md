@@ -21,6 +21,12 @@ Model Context Protocol (MCP) server and ZBrush 2026 Python SDK bridge for AI-ass
 - Generate normal and displacement maps in ZBrush with UVs and a suitable subdivision level. Use Multi Map Exporter for disk output. Turntable export requires fresh filenames and checks each frame.
 - Supply all three coordinates when setting a transform. Stroke pressure is currently fixed at 1.0.
 
+### Export behavior
+
+- STL uses a temporary ZBrush OBJ export and writes binary triangles in OBJ coordinates. This avoids 3D Print Hub exporting every subtool and asking for filenames. It does not apply printer-specific dimensions. Verify scale in your slicer. Triangles and quads are supported. The response includes the triangle count and skipped degenerate faces.
+- Use fresh output directories for FBX and Multi Map Exporter. Native plugins may create additional texture and map files. Mesh overwrite protection applies to the requested mesh path only.
+- FBX and Multi Map Exporter share a dialog watcher within each MCP process. Keep other clients idle during export. If the operation times out, check the ZBrush window and output directory before retrying.
+
 ## Architecture
 
 ```
@@ -30,12 +36,12 @@ Model Context Protocol (MCP) server and ZBrush 2026 Python SDK bridge for AI-ass
 └──────────────┘               └──────┬───────┘               └───────────────────────────┘
                                       │ Win32 PID-scoped dialog watcher
                                       ▼
-                        Assisted Multi Map Exporter / FBX / STL Save dialogs
+                        Assisted Multi Map Exporter / FBX Save dialogs
 ```
 
 - ZBrush executes SDK calls on the main UI thread. A 50 ms Win32 timer handles nonblocking reads and writes. A long SDK operation can still block the UI.
 - Socket mode uses newline-delimited UTF-8 JSON with a request ID and session token, an 8 MiB frame limit and up to eight connections. The included plugin serves socket mode only. File mode needs a separate responder. Batch launch is experimental.
-- The Win32 watcher looks for English or French save and export dialogs owned by the reported ZBrush PID. It can miss localized or custom dialogs. Stay present for exports and avoid opening unrelated dialogs. Batch FBX and STL may require manual input.
+- The Win32 watcher looks for English or French save and export dialogs owned by the reported ZBrush PID. It can miss localized or custom dialogs. Stay present for exports and avoid opening unrelated dialogs. Batch FBX opens one dialog per subtool and stops on a failed export. Multi Map Exporter can display a completion note that requires a click in ZBrush.
 - For a custom port, set `ZBRUSH_MCP_PORT` in ZBrush and `ZBRUSH_PORT` in the MCP server to the same value.
 
 ---

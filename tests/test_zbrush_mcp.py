@@ -258,6 +258,53 @@ class FakeZBC:
         return 1
 
 
+class TestExportFormats(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.obj = Path(tmp.name) / "input.obj"
+        self.stl = Path(tmp.name) / "output.stl"
+        self.vertices = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n"
+
+    def test_stl_quad_normals_and_negative_indices(self):
+        from zbrush_mcp.modules.stl import convert_obj
+        self.obj.write_text(self.vertices + "f -4/1 -3/2 -2/3 -1/4 # quad\n")
+        result = convert_obj(self.obj, self.stl, False)
+        data = self.stl.read_bytes()
+        self.assertEqual(len(data), 184)
+        self.assertEqual(result["triangles"], 2)
+        self.assertEqual(struct.unpack_from("<I", data, 80), (2,))
+        for start in [84, 134]:
+            self.assertEqual(struct.unpack_from("<3f", data, start), (0, 0, 1))
+
+    def test_invalid_stl_preserves_destination(self):
+        from zbrush_mcp.modules.stl import convert_obj
+        self.stl.write_bytes(b"keep")
+        for face in ["f 1 2 0", "f 1 3 6", "f 1 1 1", "f 1 2 3 4 5", "v nan 0 0"]:
+            self.obj.write_text(self.vertices + face)
+            with self.assertRaises(ValueError):
+                convert_obj(self.obj, self.stl, True)
+            self.assertEqual(self.stl.read_bytes(), b"keep")
+
+    def test_stl_overwrite_is_opt_in(self):
+        from zbrush_mcp.modules.stl import convert_obj
+        self.obj.write_text(self.vertices + "f 1 2 3")
+        self.stl.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            convert_obj(self.obj, self.stl, False)
+        self.assertEqual(self.stl.read_bytes(), b"keep")
+        self.assertEqual(convert_obj(self.obj, self.stl, True)["triangles"], 1)
+
+    def test_dialog_titles_match_the_requested_operation(self):
+        from zbrush_mcp.win32_dialogs import _is_save_title
+        self.assertTrue(_is_save_title("Please Save File...", "fbx"))
+        self.assertTrue(_is_save_title("Please enter file name to Save maps...", "maps"))
+        self.assertFalse(_is_save_title("Please Save File...", "maps"))
+        self.assertFalse(_is_save_title("Please enter file name to Save maps...", "fbx"))
+        for title in ("Closing Project", "Save changes?", "Export to STL File...", "Open"):
+            self.assertFalse(_is_save_title(title, "fbx"))
+
+
 class TestBridgeHandlers(unittest.TestCase):
     def setUp(self):
         self.fake_zbc = FakeZBC()

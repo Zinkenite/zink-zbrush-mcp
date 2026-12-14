@@ -1283,8 +1283,12 @@ def _exclusive_export(fn):
 @register_tool
 @_exclusive_export
 async def zbrush_export_mesh(request: ZBrushExportMeshRequest, ctx: Context) -> dict:
-    """Export mesh to file (OBJ, FBX, or STL)."""
-    client = ctx.request_context.lifespan_context.client
+    """Export OBJ, FBX or binary STL. STL uses OBJ coordinates without 3D Print Hub scaling."""
+    return await _export_one_mesh(request, ctx.request_context.lifespan_context.client)
+
+
+async def _export_one_mesh(request: ZBrushExportMeshRequest, client: ZBrushClient) -> dict:
+    """Called under the dialog lock by both single and batch exports."""
     stop_event = threading.Event()
     dialog_stats: dict = {}
     watcher_thread: Optional[threading.Thread] = None
@@ -1296,16 +1300,18 @@ async def zbrush_export_mesh(request: ZBrushExportMeshRequest, ctx: Context) -> 
         }
         if not request.overwrite and os.path.exists(request.filepath):
             return {"success": False, "error": "Destination exists. Set overwrite=true to replace it."}
-        if request.format in ("fbx", "stl"):
+        if request.format == "fbx":
             info = await client.get_info()
             zbrush_pid = info.pid or 0
-            if zbrush_pid:
-                watcher_thread = threading.Thread(
-                    target=auto_fill_zbrush_save_dialog,
-                    args=(zbrush_pid, os.path.abspath(request.filepath), request.overwrite, stop_event, dialog_stats),
-                    daemon=True,
-                )
-                watcher_thread.start()
+            if not zbrush_pid:
+                raise RuntimeError("FBX export requires the ZBrush process ID")
+            watcher_thread = threading.Thread(
+                target=auto_fill_zbrush_save_dialog,
+                args=(zbrush_pid, os.path.abspath(request.filepath), request.overwrite, stop_event, dialog_stats),
+                kwargs={"kind": "fbx"},
+                daemon=True,
+            )
+            watcher_thread.start()
 
         result = await client.render.export_mesh(ExportMeshRequest(
             filepath=os.path.abspath(request.filepath),
@@ -1321,7 +1327,7 @@ async def zbrush_export_mesh(request: ZBrushExportMeshRequest, ctx: Context) -> 
         return out
     except Exception as e:
         logger.error(f"Failed to export mesh: {e}")
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": str(e), "dialog_stats": dialog_stats}
     finally:
         stop_event.set()
         if watcher_thread is not None:
@@ -1427,12 +1433,52 @@ async def zbrush_batch_decimate(request: ZBrushBatchDecimateRequest, ctx: Contex
         return {"error": str(e)}
 
 
+async def _export_fbx_batch(request: ZBrushBatchExportRequest, client: ZBrushClient) -> dict:
+    """Each native FBX export opens a separate save dialog, even in a batch."""
+    if any(c in request.name_prefix for c in "/\\:"):
+        raise ValueError("name_prefix must be a filename prefix")
+    scene = await client.subtool.list_subtools(ListSubtoolsRequest(include_hidden=True))
+    items = {item.index: item for item in scene.subtools}
+    indices = list(items) if request.subtool_indices is None else request.subtool_indices
+    if len(set(indices)) != len(indices) or any(i not in items for i in indices):
+        raise ValueError("Batch indices must be unique and identify existing subtools")
+    if request.skip_hidden:
+        indices = [i for i in indices if items[i].visible]
+    used = set()
+    results = []
+    for index in indices:
+        item = items[index]
+        name = "".join(c if c.isalnum() or c in "-_." else "_" for c in item.name)
+        stem = request.name_prefix + name or f"subtool_{index}"
+        filename = stem + ".fbx"
+        suffix = 2
+        while filename.casefold() in used:
+            filename = f"{stem}_{suffix}.fbx"
+            suffix += 1
+        used.add(filename.casefold())
+        export = ZBrushExportMeshRequest(
+            filepath=os.path.join(request.output_dir, filename), format="fbx",
+            subtool_index=index, subdiv_level=request.subdiv_level, overwrite=request.overwrite,
+        )
+        result = await _export_one_mesh(export, client)
+        results.append({"index": index, "name": item.name, **result})
+        if not result["success"]:
+            # Do not let a subsequent watcher submit a dialog from the failed call.
+            break
+    succeeded = sum(row["success"] for row in results)
+    remaining = indices[len(results):]
+    return {"total": len(indices), "succeeded": succeeded, "failed": len(results) - succeeded,
+            "results": results, "stopped_early": bool(remaining), "not_attempted": remaining}
+
+
 @register_tool
 @_exclusive_export
 async def zbrush_batch_export(request: ZBrushBatchExportRequest, ctx: Context) -> dict:
-    """Export multiple subtools at once."""
+    """Export multiple subtools. Binary STL uses OBJ coordinates without print scaling."""
     client = ctx.request_context.lifespan_context.client
     try:
+        if request.format == "fbx":
+            return await _export_fbx_batch(request, client)
         format_map = {
             "obj": ExportFormat.OBJ,
             "fbx": ExportFormat.FBX,
@@ -1622,9 +1668,9 @@ async def zbrush_multi_map_export(
     timeout: float = 300.0,
     ctx: Context = None,
 ) -> dict:
-    """Run Multi Map Exporter ('Create All Maps') using current MME settings without manual dialog input.
+    """Run Multi Map Exporter in a dedicated output folder. Dismiss its completion note in ZBrush.
 
-    Automatically fills ZBrush's modal Save File / Overwrite dialogs scoped to ZBrush's PID.
+    The watcher fills the native save dialog. Check the output directory before retrying a timeout.
     """
     client = ctx.request_context.lifespan_context.client
     output_filepath = os.path.abspath(output_filepath)

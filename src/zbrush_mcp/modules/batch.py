@@ -1,5 +1,8 @@
 """Batch operations module."""
 
+import asyncio
+import tempfile
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..models import (
@@ -12,6 +15,7 @@ from ..models import (
     ZBrushResponse,
 )
 from .base import BaseModule
+from .stl import convert_obj
 
 
 class BatchModule(BaseModule):
@@ -48,6 +52,24 @@ class BatchModule(BaseModule):
         Returns:
             Batch operation result
         """
+        if request.format == ExportFormat.STL:
+            with tempfile.TemporaryDirectory(prefix="zbrush_stl_batch_") as tmp:
+                batch = await self.batch_export(request.model_copy(update={
+                    "format": ExportFormat.OBJ, "output_dir": tmp, "overwrite": False,
+                }))
+                for item in batch.results:
+                    if not item["success"]:
+                        continue
+                    source = Path(item.pop("exported"))
+                    target = Path(request.output_dir).absolute() / source.with_suffix(".stl").name
+                    try:
+                        item.update(await asyncio.to_thread(convert_obj, source, target, request.overwrite))
+                    except (OSError, ValueError, OverflowError) as exc:
+                        item.update(success=False, exists=False, file_size=0, error=str(exc))
+                        batch.succeeded -= 1
+                        batch.failed += 1
+                return batch
+
         response = await self._send("batch_export", {
             "output_dir": request.output_dir,
             "format": request.format.value,

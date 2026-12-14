@@ -1,8 +1,10 @@
 """Render and export operations module."""
 
+import asyncio
 import io
 import os
 import tempfile
+from pathlib import Path
 from typing import Optional
 
 from ..models import (
@@ -15,6 +17,7 @@ from ..models import (
     ZBrushResponse,
 )
 from .base import BaseModule
+from .stl import convert_obj
 
 
 def _resize_png_bytes(image_bytes: bytes, max_size: int) -> bytes:
@@ -125,6 +128,20 @@ class RenderModule(BaseModule):
         Returns:
             Response indicating success/failure
         """
+        destination = Path(request.filepath).absolute()
+        if destination.suffix.lower() != "." + request.format.value:
+            raise ValueError("Mesh filename extension must match the requested format")
+        if request.export_all and request.format != ExportFormat.FBX:
+            raise ValueError("Only FBX supports export_all. Use batch export for individual meshes.")
+        if request.format == ExportFormat.STL:
+            with tempfile.TemporaryDirectory(prefix="zbrush_stl_") as tmp:
+                source = Path(tmp) / "mesh.obj"
+                obj = await self.export_mesh(request.model_copy(update={
+                    "format": ExportFormat.OBJ, "filepath": str(source), "overwrite": False,
+                }))
+                data = await asyncio.to_thread(convert_obj, source, destination, request.overwrite)
+                data["subdiv_exported"] = (obj.data or {}).get("subdiv_exported")
+                return ZBrushResponse(success=True, message=f"Mesh exported to {destination}", data=data)
         response = await self._send("export_mesh", {
             "filepath": request.filepath,
             "format": request.format.value,

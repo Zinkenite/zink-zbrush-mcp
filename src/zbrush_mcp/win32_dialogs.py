@@ -5,8 +5,8 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import os
-import threading
 import re
+import threading
 from typing import Any, Dict, List, Set
 
 _WM_SETTEXT = 0x000C
@@ -17,7 +17,19 @@ _SMTO_ABORTIFHUNG = 0x0002
 _MSG_TIMEOUT_MS = 2000
 
 _OVERWRITE_KEYWORDS = ("replace", "overwrite", "already exist", "remplacer", "existe déjà")
-_SAVE_TITLES = ("save", "export", "enregistrer", "exporter")
+_SAVE_TITLES = {"save", "save as", "save file", "please save file", "export",
+                "please enter file name to save maps",
+                "export file", "enregistrer", "enregistrer sous", "exporter"}
+
+
+def _is_save_title(title: str, kind: str = "maps") -> bool:
+    title = title.casefold().strip().rstrip(".…").strip()
+    if title == "please save file":
+        return kind == "fbx"
+    if title == "please enter file name to save maps":
+        return kind == "maps"
+    return title in _SAVE_TITLES
+
 
 if os.name == "nt":
     _user32 = ctypes.windll.user32
@@ -51,6 +63,10 @@ if os.name == "nt":
 
     _user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.GetDlgItem.restype = wintypes.HWND
+    _user32.GetDlgCtrlID.argtypes = [wintypes.HWND]
+    _user32.GetDlgCtrlID.restype = ctypes.c_int
+    _user32.GetParent.argtypes = [wintypes.HWND]
+    _user32.GetParent.restype = wintypes.HWND
 
     _user32.SendMessageTimeoutW.argtypes = [
         wintypes.HWND,
@@ -156,7 +172,19 @@ def _find_save_filename_edit(dialog_hwnd: int) -> int:
             if edit:
                 return int(edit)
 
-    return 0
+    # Modern Common Item Dialogs nest the filename combo under DirectUIHWND.
+    # Restrict the search to the filename edit, never the folder search box.
+    matches = []
+
+    def _find(child, _):
+        if (_user32.GetDlgCtrlID(child) == 1001 and _get_class_name(child) == "Edit"
+                and _user32.IsWindowVisible(child)
+                and _get_class_name(_user32.GetParent(child)) == "ComboBox"):
+            matches.append(int(child))
+        return True
+
+    _user32.EnumChildWindows(dialog_hwnd, _WNDENUMPROC(_find), 0)
+    return matches[0] if len(matches) == 1 else 0
 
 
 def auto_fill_zbrush_save_dialog(
@@ -166,11 +194,13 @@ def auto_fill_zbrush_save_dialog(
     stop_event: threading.Event,
     stats: Dict[str, Any],
     poll_interval: float = 0.15,
+    *,
+    kind: str = "maps",
 ) -> Dict[str, Any]:
     """Watch for ZBrush Save/Overwrite dialogs and confirm them automatically.
 
     Runs in a worker thread while a blocking ZBrush plugin command (such as
-    Multi Map Exporter's Create All Maps, FBX Export, or STL Export) executes
+    Multi Map Exporter's Create All Maps or FBX Export) executes
     on ZBrush's main thread.
     """
     stats.setdefault("save_dialogs_handled", 0)
@@ -192,9 +222,11 @@ def auto_fill_zbrush_save_dialog(
                 title = _get_window_text(hwnd)
                 edit_hwnd = _find_save_filename_edit(hwnd)
                 ok_btn = int(_user32.GetDlgItem(hwnd, _IDOK) or 0)
+                if _is_save_title(title, kind) and not (edit_hwnd and ok_btn):
+                    stats["missing_control"] = "filename" if not edit_hwnd else "save"
 
                 if (edit_hwnd and ok_btn and not stats["save_dialogs_handled"]
-                        and title.casefold().startswith(_SAVE_TITLES)):
+                        and _is_save_title(title, kind)):
                     text_buf = ctypes.create_unicode_buffer(norm_path)
                     if not _send_msg_timeout(
                         edit_hwnd,
