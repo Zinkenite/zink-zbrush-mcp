@@ -14,6 +14,7 @@ Environment Variables:
 """
 
 import asyncio
+import json
 import logging
 from functools import wraps
 import os
@@ -21,7 +22,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, List, Literal, Optional
+from typing import Annotated, Any, AsyncIterator, List, Literal, Optional
 
 from mcp.server.fastmcp import Context, FastMCP, Image
 from pydantic import BaseModel, Field
@@ -128,37 +129,41 @@ logger = setup_mcp_logging()
 # =============================================================================
 
 # Scene Models
-class ZBrushNewDocumentRequest(BaseModel):
+class ToolInput(BaseModel, extra="forbid", allow_inf_nan=False):
+    """Reject misspelled options before they can select a destructive default."""
+
+
+class ZBrushNewDocumentRequest(ToolInput):
     """Request to create a new ZBrush document."""
     width: int = Field(2048, ge=256, le=8192, description="Document width in pixels")
     height: int = Field(2048, ge=256, le=8192, description="Document height in pixels")
     clear_existing: bool = Field(True, description="Whether to clear existing content")
 
 
-class ZBrushLoadProjectRequest(BaseModel):
+class ZBrushLoadProjectRequest(ToolInput):
     """Request to load a ZBrush project."""
     filepath: str = Field(..., description="Path to the ZBrush project file (.ZPR)")
 
 
-class ZBrushSaveProjectRequest(BaseModel):
+class ZBrushSaveProjectRequest(ToolInput):
     """Request to save the current project."""
     filepath: Optional[str] = Field(None, description="Path to save to (None for current)")
 
 
 # Subtool Models
-class ZBrushListSubtoolsRequest(BaseModel):
+class ZBrushListSubtoolsRequest(ToolInput):
     """Request to list subtools."""
     include_hidden: bool = Field(True, description="Include hidden subtools")
     include_poly_count: bool = Field(False, description="Include polygon counts")
 
 
-class ZBrushSelectSubtoolRequest(BaseModel):
+class ZBrushSelectSubtoolRequest(ToolInput):
     """Request to select a subtool."""
     index: Optional[int] = Field(None, description="Subtool index to select")
     name: Optional[str] = Field(None, description="Subtool name to select")
 
 
-class ZBrushCreateSubtoolRequest(BaseModel):
+class ZBrushCreateSubtoolRequest(ToolInput):
     """Request to create a new subtool."""
     primitive: Literal["sphere", "cube", "cylinder", "plane", "cone", "torus"] = Field(
         "sphere", description="Primitive type to create"
@@ -166,43 +171,43 @@ class ZBrushCreateSubtoolRequest(BaseModel):
     name: Optional[str] = Field(None, description="Name for the new subtool")
 
 
-class ZBrushDuplicateSubtoolRequest(BaseModel):
+class ZBrushDuplicateSubtoolRequest(ToolInput):
     """Request to duplicate a subtool."""
     source_index: Optional[int] = Field(None, description="Index of subtool to duplicate")
     new_name: Optional[str] = Field(None, description="Name for the duplicate")
 
 
-class ZBrushDeleteSubtoolRequest(BaseModel):
+class ZBrushDeleteSubtoolRequest(ToolInput):
     """Request to delete a subtool."""
     index: Optional[int] = Field(None, description="Index of subtool to delete")
 
 
-class ZBrushSubtoolVisibilityRequest(BaseModel):
+class ZBrushSubtoolVisibilityRequest(ToolInput):
     """Request to change subtool visibility."""
     index: Optional[int] = Field(None, description="Subtool index")
     visible: bool = Field(..., description="Whether to show or hide")
 
 
-class ZBrushRenameSubtoolRequest(BaseModel):
+class ZBrushRenameSubtoolRequest(ToolInput):
     """Request to rename a subtool."""
     index: Optional[int] = Field(None, description="Subtool index")
     new_name: str = Field(..., description="New name for the subtool")
 
 
 # Transform Models
-class ZBrushVector3(BaseModel):
+class ZBrushVector3(ToolInput):
     """3D vector for positions, rotations, scales."""
-    x: float = Field(0.0, description="X component")
-    y: float = Field(0.0, description="Y component")
-    z: float = Field(0.0, description="Z component")
+    x: float = Field(..., description="X component")
+    y: float = Field(..., description="Y component")
+    z: float = Field(..., description="Z component")
 
 
-class ZBrushGetTransformRequest(BaseModel):
+class ZBrushGetTransformRequest(ToolInput):
     """Request to get transform of a subtool."""
     subtool_index: Optional[int] = Field(None, description="Subtool index (None=current)")
 
 
-class ZBrushSetTransformRequest(BaseModel):
+class ZBrushSetTransformRequest(ToolInput):
     """Request to set transform of a subtool."""
     subtool_index: Optional[int] = Field(None, description="Subtool index (None=current)")
     position: Optional[ZBrushVector3] = Field(None, description="New position")
@@ -210,7 +215,7 @@ class ZBrushSetTransformRequest(BaseModel):
     scale: Optional[ZBrushVector3] = Field(None, description="New scale")
 
 
-class ZBrushMoveRequest(BaseModel):
+class ZBrushMoveRequest(ToolInput):
     """Request to move a subtool."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     offset_x: float = Field(0.0, description="X offset")
@@ -218,7 +223,7 @@ class ZBrushMoveRequest(BaseModel):
     offset_z: float = Field(0.0, description="Z offset")
 
 
-class ZBrushRotateRequest(BaseModel):
+class ZBrushRotateRequest(ToolInput):
     """Request to rotate a subtool."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     angle_x: float = Field(0.0, description="X rotation in degrees")
@@ -226,7 +231,7 @@ class ZBrushRotateRequest(BaseModel):
     angle_z: float = Field(0.0, description="Z rotation in degrees")
 
 
-class ZBrushScaleRequest(BaseModel):
+class ZBrushScaleRequest(ToolInput):
     """Request to scale a subtool."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     factor_x: float = Field(1.0, description="X scale factor")
@@ -236,12 +241,12 @@ class ZBrushScaleRequest(BaseModel):
 
 
 # Sculpting Models
-class ZBrushSelectBrushRequest(BaseModel):
+class ZBrushSelectBrushRequest(ToolInput):
     """Request to select a sculpting brush."""
     brush_name: str = Field(..., description="Name of the brush to select")
 
 
-class ZBrushBrushSettingsRequest(BaseModel):
+class ZBrushBrushSettingsRequest(ToolInput):
     """Request to modify brush settings."""
     size: Optional[int] = Field(None, ge=1, le=1000, description="Brush size (1-1000)")
     intensity: Optional[float] = Field(None, ge=0.0, le=100.0, description="Brush Z Intensity (0-100)")
@@ -251,14 +256,14 @@ class ZBrushBrushSettingsRequest(BaseModel):
     rgb: Optional[bool] = Field(None, description="Enable RGB painting")
 
 
-class ZBrushStrokePoint(BaseModel):
+class ZBrushStrokePoint(ToolInput):
     """A single point in a sculpting stroke."""
     x: float = Field(..., description="X canvas coordinate")
     y: float = Field(..., description="Y canvas coordinate")
-    pressure: float = Field(1.0, ge=0.0, le=1.0, description="Pressure (0-1)")
+    pressure: Literal[1.0] = 1.0
 
 
-class ZBrushPerformStrokeRequest(BaseModel):
+class ZBrushPerformStrokeRequest(ToolInput):
     """Request to perform a sculpting stroke."""
     points: List[ZBrushStrokePoint] = Field(..., min_length=2, description="Stroke points")
     brush_name: Optional[str] = Field(None, description="Brush to use")
@@ -267,32 +272,32 @@ class ZBrushPerformStrokeRequest(BaseModel):
 
 
 # Mesh Models
-class ZBrushSubdivideRequest(BaseModel):
+class ZBrushSubdivideRequest(ToolInput):
     """Request to subdivide mesh."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     levels: int = Field(1, ge=1, le=5, description="Subdivision levels to add")
     smooth: bool = Field(True, description="Apply smoothing")
 
 
-class ZBrushDecimateRequest(BaseModel):
+class ZBrushDecimateRequest(ToolInput):
     """Request to decimate mesh."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     target_percentage: float = Field(50.0, ge=1.0, le=100.0, description="Target poly %")
 
 
-class ZBrushGetMeshInfoRequest(BaseModel):
+class ZBrushGetMeshInfoRequest(ToolInput):
     """Request to get mesh information."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     include_geometry_stats: bool = Field(True, description="Include area/volume")
 
 
-class ZBrushDynameshRequest(BaseModel):
+class ZBrushDynameshRequest(ToolInput):
     """Request to apply Dynamesh."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     resolution: int = Field(128, ge=8, le=2048, description="Dynamesh resolution")
 
 
-class ZBrushZRemesherRequest(BaseModel):
+class ZBrushZRemesherRequest(ToolInput):
     """Request to apply ZRemesher."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     target_poly_count: float = Field(
@@ -302,23 +307,23 @@ class ZBrushZRemesherRequest(BaseModel):
 
 
 # Masking Models
-class ZBrushMaskAllRequest(BaseModel):
+class ZBrushMaskAllRequest(ToolInput):
     """Request to mask entire mesh."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     intensity: float = Field(1.0, ge=1.0, le=1.0, description="Only full mask intensity is supported")
 
 
-class ZBrushClearMaskRequest(BaseModel):
+class ZBrushClearMaskRequest(ToolInput):
     """Request to clear mask."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
 
 
-class ZBrushInvertMaskRequest(BaseModel):
+class ZBrushInvertMaskRequest(ToolInput):
     """Request to invert mask."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
 
 
-class ZBrushMaskByFeatureRequest(BaseModel):
+class ZBrushMaskByFeatureRequest(ToolInput):
     """Request to mask by geometric feature."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     feature: Literal["cavity", "peaks", "border", "smoothness", "intensity", "noise"] = Field(
@@ -327,65 +332,65 @@ class ZBrushMaskByFeatureRequest(BaseModel):
     intensity: float = Field(1.0, ge=1.0, le=1.0, description="Only full mask intensity is supported")
 
 
-class ZBrushBlurMaskRequest(BaseModel):
+class ZBrushBlurMaskRequest(ToolInput):
     """Request to blur mask."""
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     iterations: int = Field(1, ge=1, le=100, description="Blur iterations")
 
 
 # Material Models
-class ZBrushApplyMaterialRequest(BaseModel):
+class ZBrushApplyMaterialRequest(ToolInput):
     """Request to apply a material."""
     material_name: str = Field(..., description="Material name")
     subtool_index: Optional[int] = Field(None, description="Subtool index")
 
 
-class ZBrushColor(BaseModel):
+class ZBrushColor(ToolInput):
     """RGB color value."""
     r: float = Field(0.0, ge=0.0, le=1.0, description="Red (0-1)")
     g: float = Field(0.0, ge=0.0, le=1.0, description="Green (0-1)")
     b: float = Field(0.0, ge=0.0, le=1.0, description="Blue (0-1)")
 
 
-class ZBrushFillColorRequest(BaseModel):
+class ZBrushFillColorRequest(ToolInput):
     """Request to fill with color."""
     color: ZBrushColor = Field(..., description="Color to fill")
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     fill_mode: Literal["object"] = Field("object", description="Fill mode")
 
 
-class ZBrushGenerateMapRequest(BaseModel):
+class ZBrushGenerateMapRequest(ToolInput):
     """Request to generate a texture map."""
-    map_type: Literal["normal", "displacement", "ao", "cavity", "mask"] = Field(
+    map_type: Literal["normal", "displacement"] = Field(
         ..., description="Map type"
     )
     subtool_index: Optional[int] = Field(None, description="Subtool index")
     resolution: int = Field(2048, ge=256, le=8192, description="Map resolution")
-    filepath: Optional[str] = Field(None, description="Path to save map")
+
 
 
 # Render Models
-class ZBrushRenderBPRRequest(BaseModel):
+class ZBrushRenderBPRRequest(ToolInput):
     """Request to perform BPR render."""
     subsample: int = Field(1, ge=1, le=8, description="Antialiasing level")
     shadows: bool = Field(True, description="Enable shadows")
     ao: bool = Field(True, description="Enable ambient occlusion")
 
 
-class ZBrushExportViewportRequest(BaseModel):
+class ZBrushExportViewportRequest(ToolInput):
     """Request to export viewport image."""
     filepath: str = Field(..., description="Path to save the image")
     format: Literal["png", "psd", "jpg", "bmp", "tif"] = Field("png", description="Image format")
     render_bpr: bool = Field(False, description="Perform BPR render first")
 
 
-class ZBrushCaptureViewportRequest(BaseModel):
+class ZBrushCaptureViewportRequest(ToolInput):
     """Request to capture viewport for vision models."""
     max_size: int = Field(800, ge=100, le=4096, description="Max image dimension")
     render_bpr: bool = Field(False, description="Perform BPR render first")
 
 
-class ZBrushExportMeshRequest(BaseModel):
+class ZBrushExportMeshRequest(ToolInput):
     """Request to export mesh."""
     filepath: str = Field(..., description="Path to save the mesh")
     format: Literal["obj", "fbx", "stl"] = Field("obj", description="Format")
@@ -396,18 +401,18 @@ class ZBrushExportMeshRequest(BaseModel):
 
 
 # Timeline Models
-class ZBrushSetFrameRequest(BaseModel):
+class ZBrushSetFrameRequest(ToolInput):
     """Request to set timeline frame."""
-    frame: int = Field(..., ge=0, description="Frame number")
+    frame: int = Field(..., ge=0, le=100, description="Timeline position in percent")
 
 
-class ZBrushCreateKeyframeRequest(BaseModel):
+class ZBrushCreateKeyframeRequest(ToolInput):
     """Request to create keyframe."""
-    frame: Optional[int] = Field(None, description="Frame number")
+    frame: Optional[int] = Field(None, ge=0, le=100, description="Timeline position in percent")
     subtool_index: Optional[int] = Field(None, description="Subtool index")
 
 
-class ZBrushRenderTurntableRequest(BaseModel):
+class ZBrushRenderTurntableRequest(ToolInput):
     """Request to render turntable animation."""
     output_dir: str = Field(..., description="Output directory")
     frames: int = Field(36, ge=4, le=360, description="Number of frames")
@@ -416,14 +421,14 @@ class ZBrushRenderTurntableRequest(BaseModel):
 
 
 # Batch Models
-class ZBrushBatchDecimateRequest(BaseModel):
+class ZBrushBatchDecimateRequest(ToolInput):
     """Request to decimate multiple subtools."""
     subtool_indices: Optional[List[int]] = Field(None, description="Indices to process")
     target_percentage: float = Field(50.0, ge=1.0, le=100.0, description="Target poly %")
     skip_hidden: bool = Field(True, description="Skip hidden subtools")
 
 
-class ZBrushBatchExportRequest(BaseModel):
+class ZBrushBatchExportRequest(ToolInput):
     """Request to export multiple subtools."""
     output_dir: str = Field(..., description="Output directory")
     format: Literal["obj", "fbx", "stl"] = Field("obj", description="Format")
@@ -434,14 +439,14 @@ class ZBrushBatchExportRequest(BaseModel):
     subdiv_level: Optional[int] = Field(None, description="Subdivision level to export (1=lowest, -1=highest)")
 
 
-class ZBrushBatchSubdivideRequest(BaseModel):
+class ZBrushBatchSubdivideRequest(ToolInput):
     """Request to subdivide multiple subtools."""
     subtool_indices: Optional[List[int]] = Field(None, description="Indices to process")
     levels: int = Field(1, ge=1, le=3, description="Subdivision levels")
     skip_hidden: bool = Field(True, description="Skip hidden subtools")
 
 
-class ZBrushBatchApplyMaterialRequest(BaseModel):
+class ZBrushBatchApplyMaterialRequest(ToolInput):
     """Request to apply material to multiple subtools."""
     material_name: str = Field(..., description="Material to apply")
     subtool_indices: Optional[List[int]] = Field(None, description="Indices to process")
@@ -482,11 +487,28 @@ async def lifespan(server: FastMCP) -> AsyncIterator[MCPContext]:
 mcp = FastMCP("ZBrush", lifespan=lifespan)
 
 
+def register_tool(fn):
+    """Preserve direct Python results but signal failed tool calls to MCP clients."""
+    @wraps(fn)
+    async def invoke(*args, **kwargs):
+        result = await fn(*args, **kwargs)
+        if isinstance(result, dict) and (
+            result.get("error") or result.get("success") is False or result.get("failed", 0)
+        ):
+            # Keep per-item failures for partial batches. Never replay completed edits.
+            raise RuntimeError(json.dumps(result, ensure_ascii=False))
+        return result
+
+    mcp.tool()(invoke)
+    return fn
+
+
+
 # =============================================================================
 # Scene/Project Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_info(ctx: Context) -> dict:
     """Get information about the connected ZBrush instance.
     
@@ -510,7 +532,7 @@ async def zbrush_get_info(ctx: Context) -> dict:
         return {"error": str(e), "is_connected": False}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_new_document(request: ZBrushNewDocumentRequest, ctx: Context) -> dict:
     """Create a new ZBrush document with specified dimensions."""
     client = ctx.request_context.lifespan_context.client
@@ -526,21 +548,21 @@ async def zbrush_new_document(request: ZBrushNewDocumentRequest, ctx: Context) -
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_load_project(request: ZBrushLoadProjectRequest, ctx: Context) -> dict:
-    """Load a ZBrush project file (.ZPR)."""
+    """Request a project load. Respond to any unsaved changes prompt in ZBrush and verify the scene."""
     client = ctx.request_context.lifespan_context.client
     try:
         result = await client.scene.load_project(LoadProjectRequest(
             filepath=request.filepath,
         ))
-        return {"success": result.success, "message": result.message}
+        return {"success": result.success, "message": result.message, **(result.data or {})}
     except Exception as e:
         logger.error(f"Failed to load project: {e}")
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_save_project(request: ZBrushSaveProjectRequest, ctx: Context) -> dict:
     """Save the current ZBrush project."""
     client = ctx.request_context.lifespan_context.client
@@ -548,13 +570,13 @@ async def zbrush_save_project(request: ZBrushSaveProjectRequest, ctx: Context) -
         result = await client.scene.save_project(SaveProjectRequest(
             filepath=request.filepath,
         ))
-        return {"success": result.success, "message": result.message}
+        return {"success": result.success, "message": result.message, **(result.data or {})}
     except Exception as e:
         logger.error(f"Failed to save project: {e}")
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_document_info(ctx: Context) -> dict:
     """Get information about the current document."""
     client = ctx.request_context.lifespan_context.client
@@ -565,6 +587,7 @@ async def zbrush_get_document_info(ctx: Context) -> dict:
             "height": info.height,
             "filepath": info.filepath,
             "modified": info.modified,
+            "save_state_known": info.modified is not None,
         }
     except Exception as e:
         logger.error(f"Failed to get document info: {e}")
@@ -575,7 +598,7 @@ async def zbrush_get_document_info(ctx: Context) -> dict:
 # Subtool Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_list_subtools(request: ZBrushListSubtoolsRequest, ctx: Context) -> dict:
     """List all subtools in the current tool.
     
@@ -608,7 +631,7 @@ async def zbrush_list_subtools(request: ZBrushListSubtoolsRequest, ctx: Context)
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_select_subtool(request: ZBrushSelectSubtoolRequest, ctx: Context) -> dict:
     """Select a subtool by index or name."""
     client = ctx.request_context.lifespan_context.client
@@ -623,7 +646,7 @@ async def zbrush_select_subtool(request: ZBrushSelectSubtoolRequest, ctx: Contex
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_create_subtool(request: ZBrushCreateSubtoolRequest, ctx: Context) -> dict:
     """Create a new subtool from a primitive shape."""
     client = ctx.request_context.lifespan_context.client
@@ -638,7 +661,7 @@ async def zbrush_create_subtool(request: ZBrushCreateSubtoolRequest, ctx: Contex
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_duplicate_subtool(request: ZBrushDuplicateSubtoolRequest, ctx: Context) -> dict:
     """Duplicate an existing subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -653,7 +676,7 @@ async def zbrush_duplicate_subtool(request: ZBrushDuplicateSubtoolRequest, ctx: 
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_delete_subtool(request: ZBrushDeleteSubtoolRequest, ctx: Context) -> dict:
     """Delete a subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -667,7 +690,7 @@ async def zbrush_delete_subtool(request: ZBrushDeleteSubtoolRequest, ctx: Contex
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_subtool_visibility(request: ZBrushSubtoolVisibilityRequest, ctx: Context) -> dict:
     """Show or hide a subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -682,7 +705,7 @@ async def zbrush_set_subtool_visibility(request: ZBrushSubtoolVisibilityRequest,
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_rename_subtool(request: ZBrushRenameSubtoolRequest, ctx: Context) -> dict:
     """Rename a subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -701,7 +724,7 @@ async def zbrush_rename_subtool(request: ZBrushRenameSubtoolRequest, ctx: Contex
 # Transform Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_transform(request: ZBrushGetTransformRequest, ctx: Context) -> dict:
     """Get the current transform (position, rotation, scale) of a subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -719,7 +742,7 @@ async def zbrush_get_transform(request: ZBrushGetTransformRequest, ctx: Context)
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_transform(request: ZBrushSetTransformRequest, ctx: Context) -> dict:
     """Set the transform (position, rotation, scale) of a subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -740,7 +763,7 @@ async def zbrush_set_transform(request: ZBrushSetTransformRequest, ctx: Context)
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_move(request: ZBrushMoveRequest, ctx: Context) -> dict:
     """Move a subtool by an offset."""
     client = ctx.request_context.lifespan_context.client
@@ -755,7 +778,7 @@ async def zbrush_move(request: ZBrushMoveRequest, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_rotate(request: ZBrushRotateRequest, ctx: Context) -> dict:
     """Rotate a subtool by specified angles."""
     client = ctx.request_context.lifespan_context.client
@@ -770,7 +793,7 @@ async def zbrush_rotate(request: ZBrushRotateRequest, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_scale(request: ZBrushScaleRequest, ctx: Context) -> dict:
     """Scale a subtool by specified factors."""
     client = ctx.request_context.lifespan_context.client
@@ -790,7 +813,7 @@ async def zbrush_scale(request: ZBrushScaleRequest, ctx: Context) -> dict:
 # Sculpting Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_select_brush(request: ZBrushSelectBrushRequest, ctx: Context) -> dict:
     """Select a sculpting brush by name.
     
@@ -808,7 +831,7 @@ async def zbrush_select_brush(request: ZBrushSelectBrushRequest, ctx: Context) -
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_brush_settings(ctx: Context) -> dict:
     """Get current brush settings."""
     client = ctx.request_context.lifespan_context.client
@@ -828,7 +851,7 @@ async def zbrush_get_brush_settings(ctx: Context) -> dict:
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_brush_settings(request: ZBrushBrushSettingsRequest, ctx: Context) -> dict:
     """Modify brush settings (size, intensity, focal shift, zadd/zsub, rgb)."""
     client = ctx.request_context.lifespan_context.client
@@ -847,7 +870,7 @@ async def zbrush_set_brush_settings(request: ZBrushBrushSettingsRequest, ctx: Co
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_perform_stroke(request: ZBrushPerformStrokeRequest, ctx: Context) -> dict:
     """Perform a sculpting stroke on the canvas.
     
@@ -868,7 +891,7 @@ async def zbrush_perform_stroke(request: ZBrushPerformStrokeRequest, ctx: Contex
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_list_brushes(search: Optional[str] = None, ctx: Context = None) -> dict:
     """List available sculpting brushes, optionally filtered by substring."""
     client = ctx.request_context.lifespan_context.client
@@ -880,7 +903,7 @@ async def zbrush_list_brushes(search: Optional[str] = None, ctx: Context = None)
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_enable_symmetry(axis: str, ctx: Context) -> dict:
     """Enable symmetry on specified axis (x, y, or z)."""
     client = ctx.request_context.lifespan_context.client
@@ -892,7 +915,7 @@ async def zbrush_enable_symmetry(axis: str, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_disable_symmetry(ctx: Context) -> dict:
     """Disable symmetry."""
     client = ctx.request_context.lifespan_context.client
@@ -908,7 +931,7 @@ async def zbrush_disable_symmetry(ctx: Context) -> dict:
 # Mesh Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_mesh_info(request: ZBrushGetMeshInfoRequest, ctx: Context) -> dict:
     """Get detailed information about mesh geometry.
     
@@ -941,7 +964,7 @@ async def zbrush_get_mesh_info(request: ZBrushGetMeshInfoRequest, ctx: Context) 
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_subdivide(request: ZBrushSubdivideRequest, ctx: Context) -> dict:
     """Subdivide the mesh to add detail."""
     client = ctx.request_context.lifespan_context.client
@@ -957,7 +980,7 @@ async def zbrush_subdivide(request: ZBrushSubdivideRequest, ctx: Context) -> dic
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_decimate(request: ZBrushDecimateRequest, ctx: Context) -> dict:
     """Reduce polygon count while preserving detail."""
     client = ctx.request_context.lifespan_context.client
@@ -972,7 +995,7 @@ async def zbrush_decimate(request: ZBrushDecimateRequest, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_dynamesh(request: ZBrushDynameshRequest, ctx: Context) -> dict:
     """Apply Dynamesh to create uniform topology."""
     client = ctx.request_context.lifespan_context.client
@@ -987,7 +1010,7 @@ async def zbrush_dynamesh(request: ZBrushDynameshRequest, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_zremesher(request: ZBrushZRemesherRequest, ctx: Context) -> dict:
     """Apply ZRemesher for clean quad topology."""
     client = ctx.request_context.lifespan_context.client
@@ -1003,7 +1026,7 @@ async def zbrush_zremesher(request: ZBrushZRemesherRequest, ctx: Context) -> dic
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_mirror(axis: str, merge: bool, ctx: Context) -> dict:
     """Mirror the mesh on specified axis."""
     client = ctx.request_context.lifespan_context.client
@@ -1015,7 +1038,7 @@ async def zbrush_mirror(axis: str, merge: bool, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_close_holes(ctx: Context) -> dict:
     """Close holes in the mesh to make it watertight."""
     client = ctx.request_context.lifespan_context.client
@@ -1031,7 +1054,7 @@ async def zbrush_close_holes(ctx: Context) -> dict:
 # Masking Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_mask_all(request: ZBrushMaskAllRequest, ctx: Context) -> dict:
     """Mask the entire mesh."""
     client = ctx.request_context.lifespan_context.client
@@ -1046,7 +1069,7 @@ async def zbrush_mask_all(request: ZBrushMaskAllRequest, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_clear_mask(request: ZBrushClearMaskRequest, ctx: Context) -> dict:
     """Clear all masking from the mesh."""
     client = ctx.request_context.lifespan_context.client
@@ -1060,7 +1083,7 @@ async def zbrush_clear_mask(request: ZBrushClearMaskRequest, ctx: Context) -> di
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_invert_mask(request: ZBrushInvertMaskRequest, ctx: Context) -> dict:
     """Invert the current mask."""
     client = ctx.request_context.lifespan_context.client
@@ -1074,7 +1097,7 @@ async def zbrush_invert_mask(request: ZBrushInvertMaskRequest, ctx: Context) -> 
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_mask_by_feature(request: ZBrushMaskByFeatureRequest, ctx: Context) -> dict:
     """Mask by geometric feature (cavity, peaks, border, polygroups)."""
     client = ctx.request_context.lifespan_context.client
@@ -1090,7 +1113,7 @@ async def zbrush_mask_by_feature(request: ZBrushMaskByFeatureRequest, ctx: Conte
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_blur_mask(request: ZBrushBlurMaskRequest, ctx: Context) -> dict:
     """Blur/soften the mask edges."""
     client = ctx.request_context.lifespan_context.client
@@ -1109,7 +1132,7 @@ async def zbrush_blur_mask(request: ZBrushBlurMaskRequest, ctx: Context) -> dict
 # Material Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_apply_material(request: ZBrushApplyMaterialRequest, ctx: Context) -> dict:
     """Apply a material to a subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -1124,7 +1147,7 @@ async def zbrush_apply_material(request: ZBrushApplyMaterialRequest, ctx: Contex
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_fill_color(request: ZBrushFillColorRequest, ctx: Context) -> dict:
     """Fill subtool with polypaint color."""
     client = ctx.request_context.lifespan_context.client
@@ -1140,23 +1163,15 @@ async def zbrush_fill_color(request: ZBrushFillColorRequest, ctx: Context) -> di
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_generate_map(request: ZBrushGenerateMapRequest, ctx: Context) -> dict:
-    """Generate a texture map (normal, displacement, AO, cavity, mask)."""
+    """Generate a normal or displacement map in ZBrush. Use Multi Map Exporter to write maps to disk."""
     client = ctx.request_context.lifespan_context.client
     try:
-        map_type_map = {
-            "normal": MapType.NORMAL,
-            "displacement": MapType.DISPLACEMENT,
-            "ao": MapType.AO,
-            "cavity": MapType.CAVITY,
-            "mask": MapType.MASK,
-        }
         result = await client.material.generate_map(GenerateMapRequest(
-            map_type=map_type_map[request.map_type],
+            map_type=MapType(request.map_type),
             subtool_index=request.subtool_index,
             resolution=request.resolution,
-            filepath=request.filepath,
         ))
         return {
             "success": result.success,
@@ -1169,7 +1184,7 @@ async def zbrush_generate_map(request: ZBrushGenerateMapRequest, ctx: Context) -
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_list_materials(search: Optional[str] = None, ctx: Context = None) -> dict:
     """List available materials, optionally filtered by substring."""
     client = ctx.request_context.lifespan_context.client
@@ -1185,7 +1200,7 @@ async def zbrush_list_materials(search: Optional[str] = None, ctx: Context = Non
 # Render/Export Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_render_bpr(request: ZBrushRenderBPRRequest, ctx: Context) -> dict:
     """Perform Best Preview Render (BPR)."""
     client = ctx.request_context.lifespan_context.client
@@ -1201,7 +1216,7 @@ async def zbrush_render_bpr(request: ZBrushRenderBPRRequest, ctx: Context) -> di
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_export_viewport(request: ZBrushExportViewportRequest, ctx: Context) -> dict:
     """Export the viewport as an image file."""
     client = ctx.request_context.lifespan_context.client
@@ -1229,7 +1244,7 @@ async def zbrush_export_viewport(request: ZBrushExportViewportRequest, ctx: Cont
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_see_viewport(request: ZBrushCaptureViewportRequest, ctx: Context) -> Image:
     """Capture the current ZBrush viewport for visual feedback.
     
@@ -1265,7 +1280,7 @@ def _exclusive_export(fn):
     return wrapped
 
 
-@mcp.tool()
+@register_tool
 @_exclusive_export
 async def zbrush_export_mesh(request: ZBrushExportMeshRequest, ctx: Context) -> dict:
     """Export mesh to file (OBJ, FBX, or STL)."""
@@ -1317,26 +1332,32 @@ async def zbrush_export_mesh(request: ZBrushExportMeshRequest, ctx: Context) -> 
 # Timeline Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_timeline_info(ctx: Context) -> dict:
-    """Get timeline information."""
+    """Get timeline position, duration and recording/playback rates. Legacy current_frame is a percentage."""
     client = ctx.request_context.lifespan_context.client
     try:
         info = await client.timeline.get_timeline_info()
         return {
+            "normalized_time": info.normalized_time,
+            "position_percent": info.current_frame,
             "current_frame": info.current_frame,
+            "frame_unit": "percent",
             "total_frames": info.total_frames,
             "keyframe_count": info.keyframe_count,
             "fps": info.fps,
+            "recording_fps": info.recording_fps,
+            "playback_fps": info.playback_fps,
+            "duration_seconds": info.duration_seconds,
         }
     except Exception as e:
         logger.error(f"Failed to get timeline info: {e}")
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_frame(request: ZBrushSetFrameRequest, ctx: Context) -> dict:
-    """Set the current timeline frame."""
+    """Set the timeline position as a percentage from 0 to 100."""
     client = ctx.request_context.lifespan_context.client
     try:
         result = await client.timeline.set_frame(SetTimelineFrameRequest(
@@ -1348,9 +1369,9 @@ async def zbrush_set_frame(request: ZBrushSetFrameRequest, ctx: Context) -> dict
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_create_keyframe(request: ZBrushCreateKeyframeRequest, ctx: Context) -> dict:
-    """Create a keyframe at the current or specified frame."""
+    """Create a keyframe at the current or specified timeline percentage."""
     client = ctx.request_context.lifespan_context.client
     try:
         result = await client.timeline.create_keyframe(CreateKeyframeRequest(
@@ -1363,7 +1384,7 @@ async def zbrush_create_keyframe(request: ZBrushCreateKeyframeRequest, ctx: Cont
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_render_turntable(request: ZBrushRenderTurntableRequest, ctx: Context) -> dict:
     """Render a turntable animation sequence."""
     client = ctx.request_context.lifespan_context.client
@@ -1385,7 +1406,7 @@ async def zbrush_render_turntable(request: ZBrushRenderTurntableRequest, ctx: Co
 # Batch Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_batch_decimate(request: ZBrushBatchDecimateRequest, ctx: Context) -> dict:
     """Decimate multiple subtools at once."""
     client = ctx.request_context.lifespan_context.client
@@ -1406,7 +1427,7 @@ async def zbrush_batch_decimate(request: ZBrushBatchDecimateRequest, ctx: Contex
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 @_exclusive_export
 async def zbrush_batch_export(request: ZBrushBatchExportRequest, ctx: Context) -> dict:
     """Export multiple subtools at once."""
@@ -1437,7 +1458,7 @@ async def zbrush_batch_export(request: ZBrushBatchExportRequest, ctx: Context) -
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_batch_subdivide(request: ZBrushBatchSubdivideRequest, ctx: Context) -> dict:
     """Subdivide multiple subtools at once."""
     client = ctx.request_context.lifespan_context.client
@@ -1458,7 +1479,7 @@ async def zbrush_batch_subdivide(request: ZBrushBatchSubdivideRequest, ctx: Cont
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_batch_apply_material(request: ZBrushBatchApplyMaterialRequest, ctx: Context) -> dict:
     """Apply material to multiple subtools at once."""
     client = ctx.request_context.lifespan_context.client
@@ -1483,7 +1504,7 @@ async def zbrush_batch_apply_material(request: ZBrushBatchApplyMaterialRequest, 
 # Low-Level Tools
 # =============================================================================
 
-@mcp.tool()
+@register_tool
 async def zbrush_press_button(ui_path: str, ctx: Context) -> dict:
     """Press a ZBrush UI button/command directly.
     
@@ -1503,7 +1524,7 @@ async def zbrush_press_button(ui_path: str, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_ui_value(ui_path: str, ctx: Context) -> dict:
     """Get a ZBrush UI slider/value."""
     client = ctx.request_context.lifespan_context.client
@@ -1515,7 +1536,7 @@ async def zbrush_get_ui_value(ui_path: str, ctx: Context) -> dict:
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_ui_value(ui_path: str, value: float, ctx: Context) -> dict:
     """Set a ZBrush UI slider/value."""
     client = ctx.request_context.lifespan_context.client
@@ -1529,7 +1550,7 @@ async def zbrush_set_ui_value(ui_path: str, value: float, ctx: Context) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_ui_info(ui_path: str, ctx: Context) -> dict:
     """Inspect a ZBrush UI item (existence, title, value, min, max, enabled state)."""
     client = ctx.request_context.lifespan_context.client
@@ -1543,7 +1564,7 @@ async def zbrush_get_ui_info(ui_path: str, ctx: Context) -> dict:
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_subdiv(
     level: int,
     subtool_index: Optional[int] = None,
@@ -1552,6 +1573,8 @@ async def zbrush_set_subdiv(
     """Set subdivision level on the active or specified subtool (1=lowest, -1=highest)."""
     client = ctx.request_context.lifespan_context.client
     try:
+        if level != -1 and level < 1:
+            raise ValueError("Use -1 for highest level or a positive subdivision level")
         resp = await client.execute_raw(
             "set_subdiv",
             {"level": level, "subtool_index": subtool_index},
@@ -1587,10 +1610,10 @@ async def zbrush_execute_python(
 
 
 if os.getenv("ZBRUSH_MCP_ALLOW_PYTHON") == "1":
-    mcp.tool()(zbrush_execute_python)
+    register_tool(zbrush_execute_python)
 
 
-@mcp.tool()
+@register_tool
 @_exclusive_export
 async def zbrush_multi_map_export(
     output_filepath: str,
@@ -1674,8 +1697,8 @@ async def zbrush_multi_map_export(
             watcher_thread.join(timeout=2.0)
 
 
-@mcp.tool()
-async def zbrush_undo(steps: int = 1, ctx: Context = None) -> dict:
+@register_tool
+async def zbrush_undo(steps: Annotated[int, Field(ge=1, le=50)] = 1, ctx: Context = None) -> dict:
     """Undo recent tool actions (1-50 steps)."""
     client = ctx.request_context.lifespan_context.client
     try:
@@ -1688,8 +1711,8 @@ async def zbrush_undo(steps: int = 1, ctx: Context = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
-async def zbrush_redo(steps: int = 1, ctx: Context = None) -> dict:
+@register_tool
+async def zbrush_redo(steps: Annotated[int, Field(ge=1, le=50)] = 1, ctx: Context = None) -> dict:
     """Redo undone tool actions (1-50 steps)."""
     client = ctx.request_context.lifespan_context.client
     try:
@@ -1702,7 +1725,7 @@ async def zbrush_redo(steps: int = 1, ctx: Context = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_fit_to_view(ctx: Context = None) -> dict:
     """Frame the active subtool in the ZBrush viewport."""
     client = ctx.request_context.lifespan_context.client
@@ -1714,7 +1737,7 @@ async def zbrush_fit_to_view(ctx: Context = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_camera_view(
     view: Literal["front", "back", "left", "right", "top", "bottom", "three_quarter"],
     fit: bool = True,
@@ -1732,7 +1755,7 @@ async def zbrush_set_camera_view(
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_active_subtool(ctx: Context = None) -> dict:
     """Get details for the currently active subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -1746,7 +1769,7 @@ async def zbrush_get_active_subtool(ctx: Context = None) -> dict:
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_show_all_subtools(ctx: Context = None) -> dict:
     """Make all subtools visible."""
     client = ctx.request_context.lifespan_context.client
@@ -1758,7 +1781,7 @@ async def zbrush_show_all_subtools(ctx: Context = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_solo_subtool(index: Optional[int] = None, ctx: Context = None) -> dict:
     """Enable Solo mode for the active or specified subtool."""
     client = ctx.request_context.lifespan_context.client
@@ -1770,7 +1793,7 @@ async def zbrush_solo_subtool(index: Optional[int] = None, ctx: Context = None) 
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_get_mme_settings(ctx: Context = None) -> dict:
     """Read current Multi Map Exporter toggles and Displacement/Normal map options."""
     client = ctx.request_context.lifespan_context.client
@@ -1784,7 +1807,7 @@ async def zbrush_get_mme_settings(ctx: Context = None) -> dict:
         return {"error": str(e)}
 
 
-@mcp.tool()
+@register_tool
 async def zbrush_set_mme_settings(settings: dict, ctx: Context = None) -> dict:
     """Update Multi Map Exporter settings (e.g. displacement, map_size, disp_32bit, disp_exr)."""
     client = ctx.request_context.lifespan_context.client

@@ -22,6 +22,7 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import secrets
 import select
@@ -33,7 +34,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "2.0.0"
+BRIDGE_VERSION = "2.1.0"
 
 
 _MAX_FRAME = 8 * 1024 * 1024
@@ -563,7 +564,13 @@ class ZBrushMCPBridge:
             self._close_client(client)
             return
 
-        response = self._execute_command(command)
+        deadline = command.get("deadline")
+        if (type(deadline) not in (int, float) or not 0 < deadline < math.inf
+                or time.monotonic() >= deadline):
+            response = {"id": req_id, "status": "error",
+                        "message": "Missing or expired request deadline. Command was not run. Use server 2.1+."}
+        else:
+            response = self._execute_command(command)
         try:
             payload = json.dumps(response, allow_nan=False).encode("utf-8")
             if len(payload) > _MAX_FRAME:
@@ -856,14 +863,18 @@ class ZBrushMCPBridge:
         }
 
     def _handle_undo(self, steps: int = 1) -> Dict[str, Any]:
-        count = max(1, min(int(steps), 50))
+        if type(steps) is not int or not 1 <= steps <= 50:
+            raise ValueError("History steps must be between 1 and 50")
+        count = steps
         if ZBRUSH_AVAILABLE:
             for _ in range(count):
                 zbc.press("Edit:Tool:Undo")
         return {"undone": count}
 
     def _handle_redo(self, steps: int = 1) -> Dict[str, Any]:
-        count = max(1, min(int(steps), 50))
+        if type(steps) is not int or not 1 <= steps <= 50:
+            raise ValueError("History steps must be between 1 and 50")
+        count = steps
         if ZBRUSH_AVAILABLE:
             for _ in range(count):
                 zbc.press("Edit:Tool:Redo")
@@ -893,7 +904,7 @@ class ZBrushMCPBridge:
                 raise FileNotFoundError(f"Project file not found: {filepath}")
             zbc.set_next_filename(filepath)
             zbc.press("File:Open")
-        return {"loaded": filepath}
+        return {"requested_path": filepath, "load_verified": False}
 
     def _handle_save_project(
         self,
@@ -905,11 +916,15 @@ class ZBrushMCPBridge:
                 parent = os.path.dirname(os.path.abspath(filepath))
                 if parent:
                     os.makedirs(parent, exist_ok=True)
+                if os.path.exists(filepath):
+                    raise FileExistsError("Choose a new project filename or save the current project in ZBrush")
                 zbc.set_next_filename(filepath)
                 zbc.press("File:Save As")
+                if not os.path.isfile(filepath) or not os.path.getsize(filepath):
+                    raise RuntimeError("ZBrush did not write the requested project file")
             else:
                 zbc.press("File:Save As" if save_as else "File:Save")
-        return {"saved": filepath or "current"}
+        return {"saved": filepath or "current", "file_verified": bool(filepath)}
 
     def _handle_get_document_info(self) -> Dict[str, Any]:
         if ZBRUSH_AVAILABLE:
@@ -917,9 +932,10 @@ class ZBrushMCPBridge:
                 "width": int(zbc.get("Document:Width")),
                 "height": int(zbc.get("Document:Height")),
                 "filepath": None,
-                "modified": False,
+                "modified": None,
+                "save_state_known": False,
             }
-        return {"width": 2048, "height": 2048, "filepath": None, "modified": False}
+        return {"width": 2048, "height": 2048, "filepath": None, "modified": None, "save_state_known": False}
 
     def _handle_set_document_settings(self, **kwargs) -> Dict[str, Any]:
         if ZBRUSH_AVAILABLE:
@@ -1449,7 +1465,8 @@ class ZBrushMCPBridge:
             if kwargs.get("brush_intensity") is not None:
                 zbc.set("Draw:Z Intensity", kwargs["brush_intensity"])
             stroke = self._build_stroke(points)
-            zbc.canvas_stroke(stroke)
+            if zbc.canvas_stroke(stroke) is False:
+                raise RuntimeError("ZBrush rejected the canvas stroke")
         return {"strokes": 1, "points": len(points)}
 
     def _handle_perform_strokes(self, strokes: list, **kwargs) -> Dict[str, Any]:
@@ -2006,6 +2023,8 @@ class ZBrushMCPBridge:
         filepath: Optional[str] = None,
         **kwargs,
     ) -> Dict[str, Any]:
+        if filepath is not None:
+            raise ValueError("Use Multi Map Exporter to write maps to disk")
         if map_type not in ("normal", "displacement"):
             raise ValueError(
                 f"Map type '{map_type}' is not supported by zbrush_generate_map. "
@@ -2013,12 +2032,20 @@ class ZBrushMCPBridge:
             )
         if ZBRUSH_AVAILABLE:
             def _gen() -> Dict[str, Any]:
+                if zbc.exists("Tool:UV Map:Delete UV") and not zbc.is_enabled("Tool:UV Map:Delete UV"):
+                    raise ValueError("The selected subtool needs UVs before generating a map")
                 if zbc.exists("Tool:UV Map:UV Map Size"):
                     zbc.set("Tool:UV Map:UV Map Size", resolution)
                 if map_type == "normal":
-                    zbc.create_normal_map(resolution, resolution)
+                    create, clone = "Tool:Normal Map:Create NormalMap", "Tool:Normal Map:Clone NM"
                 else:
-                    zbc.create_displacement_map(resolution, resolution)
+                    create, clone = "Tool:Displacement Map:Create DispMap", "Tool:Displacement Map:Clone Disp"
+                if not zbc.exists(create) or not zbc.is_enabled(create):
+                    raise RuntimeError(f"{create} unavailable. Check subdivision level and UVs.")
+                # In 2026.001 the SDK create_* functions can return without a usable map.
+                zbc.press(create)
+                if not zbc.exists(clone) or not zbc.is_enabled(clone):
+                    raise RuntimeError("No map available after generation. Check UVs and subdivision level.")
                 return {
                     "generated": map_type,
                     "resolution": resolution,
@@ -2335,21 +2362,12 @@ class ZBrushMCPBridge:
     # =========================================================================
 
     def _handle_get_timeline_info(self) -> Dict[str, Any]:
-        if ZBRUSH_AVAILABLE:
-            norm = float(zbc.get_timeline_time())
-            return {
-                "normalized_time": norm,
-                "current_frame": int(round(norm * 100.0)),
-                "total_frames": 100,
-                "keyframe_count": int(zbc.get_keyframes_count()),
-                "fps": 30,
-            }
+        norm = float(zbc.get_timeline_time())
         return {
-            "normalized_time": 0.0,
-            "current_frame": 0,
-            "total_frames": 100,
-            "keyframe_count": 0,
-            "fps": 30,
+            "normalized_time": norm,
+            "current_frame": int(round(norm * 100.0)),
+            "frame_unit": "percent",
+            "keyframe_count": int(zbc.get_keyframes_count()),
         }
 
     def _handle_set_timeline_frame(self, frame: int, **kwargs) -> Dict[str, Any]:
@@ -2380,7 +2398,11 @@ class ZBrushMCPBridge:
         **kwargs,
     ) -> Dict[str, Any]:
         os.makedirs(output_dir, exist_ok=True)
-        files: List[str] = []
+        if format not in ("png", "jpg") or not 4 <= frames <= 360:
+            raise ValueError("Choose PNG or JPG and 4 to 360 frames")
+        files = [os.path.join(output_dir, f"frame_{i:04d}.{format}") for i in range(frames)]
+        if any(os.path.exists(path) for path in files):
+            raise FileExistsError("Turntable frames already exist. Choose a new output directory.")
         if ZBRUSH_AVAILABLE:
             t0 = zbc.get_transform()
             try:
@@ -2393,10 +2415,11 @@ class ZBrushMCPBridge:
                     )
                     if render_bpr:
                         zbc.press("Render:BPR")
-                    out_path = os.path.join(output_dir, f"frame_{i:04d}.{format}")
+                    out_path = files[i]
                     zbc.set_next_filename(out_path)
                     zbc.press("Document:Export")
-                    files.append(out_path)
+                    if not os.path.isfile(out_path) or not os.path.getsize(out_path):
+                        raise RuntimeError(f"Missing or empty frame {i}. Earlier frames remain in {output_dir}.")
             finally:
                 zbc.set_transform(*t0)
         return {"frames_rendered": len(files), "output_dir": output_dir, "files": files}

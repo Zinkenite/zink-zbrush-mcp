@@ -71,6 +71,8 @@ class MaterialModule(BaseModule):
         Returns:
             Map generation result
         """
+        if request.filepath is not None:
+            raise ValueError("generate_map only creates maps in ZBrush. Use Multi Map Exporter to save files.")
         response = await self._send("generate_map", {
             "map_type": request.map_type.value,
             "subtool_index": request.subtool_index,

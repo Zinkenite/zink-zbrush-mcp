@@ -2,15 +2,24 @@
 
 Model Context Protocol (MCP) server and ZBrush 2026 Python SDK bridge for AI-assisted 3D sculpting, scene inspection, lookdev export, and automation.
 
-## Upgrading from 1.x
+## Upgrading to 2.1
 
-**Update the server and plugin together.** The socket protocol changed in 2.0. Back up your existing plugin and MCP configuration, close ZBrush, replace the plugin, then point the MCP client at the matching server checkout. Keep an existing startup loader if it already runs the plugin. Restart both processes and call `zbrush_get_info` to check that the bridge reports version 2.0.0. To roll back, restore both components.
+**Update the server and plugin together.** Version 2.1 requires a request deadline in addition to the session token introduced in 2.0. Back up your existing plugin and MCP configuration, close ZBrush, replace the plugin, then point the MCP client at the matching server checkout. Keep an existing startup loader if it already runs the plugin. Restart both processes and call `zbrush_get_info` to check that the bridge reports version 2.1.0. To roll back, restore both components.
 
 - Run both processes under the same Windows account. The plugin binds to IPv4 loopback and generates a new token on startup in `%LOCALAPPDATA%\ZBrushMCP\<port>.token`. The client reads it automatically. Other processes running as your account can also read it. Only connect trusted clients.
 - Python execution is disabled by default. To allow arbitrary Python code with your account's permissions, set `ZBRUSH_MCP_ALLOW_PYTHON=1` in **both** process environments before startup. The remaining tools can still edit projects, press buttons and write files.
 - Mesh and batch mesh exports refuse existing paths by default. Set `overwrite=true` to allow replacement. Multi Map Exporter uses this flag for dialog automation only. Use an empty, dedicated output directory because its generated filenames depend on plugin settings.
 - A lost reply or timeout can mean the edit finished. Inspect the scene before trying again. Only selected read-only queries reconnect and retry automatically.
 - Only full mask intensity and object fill are supported. Individual renames in multi-subtool tools are rejected. Duplicating with a requested name returns a note when manual renaming is needed.
+
+## Tool behavior in 2.1
+
+- Expired socket requests are rejected before dispatch. If ZBrush is waiting for input, respond in its window. A timeout cannot stop an operation that has already started.
+- MCP reports tool failures and partially failed batches with `isError`. Inspect the returned item details before retrying. Unknown fields in request objects are rejected.
+- The SDK does not provide a reliable unsaved-changes flag here. `modified` is null and `save_state_known` is false. Use a fresh .zpr path for a verified save. When opening a project, answer any save prompt in ZBrush and verify the resulting scene before editing.
+- Timeline positions use 0 to 100 percent. `normalized_time` is the SDK position from 0 to 1. `current_frame` is a legacy percentage. `fps` aliases playback FPS. Recording FPS and timeline duration are separate readings. Unknown values are null.
+- Generate normal and displacement maps in ZBrush with UVs and a suitable subdivision level. Use Multi Map Exporter for disk output. Turntable export requires fresh filenames and checks each frame.
+- Supply all three coordinates when setting a transform. Stroke pressure is currently fixed at 1.0.
 
 ## Architecture
 

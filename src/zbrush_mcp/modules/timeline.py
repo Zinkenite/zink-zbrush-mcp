@@ -25,13 +25,25 @@ class TimelineModule(BaseModule):
         """
         response = await self._send("get_timeline_info")
         result = self._check_response(response, "Get timeline info")
+        # Older bridges sent constant FPS and frame counts. Only trust SDK data.
+        norm = result["normalized_time"]
+        async def setting(path: str) -> Optional[float]:
+            response = await self._send("get_ui_info", {"path": path})
+            if response.get("status") != "success":
+                return None
+            return response["result"].get("value")
+
+        playback = await setting("Movie:Modifiers:Playback FPS")
         return TimelineInfo(
-            current_frame=result.get("current_frame", 0),
-            total_frames=result.get("total_frames", 0),
-            keyframe_count=result.get("keyframe_count", 0),
-            fps=result.get("fps", 30),
+            playback_fps=playback,
+            fps=playback,
+            recording_fps=await setting("Movie:Modifiers:Recording FPS"),
+            duration_seconds=await setting("Movie:Timeline:Duration"),
+            normalized_time=norm,
+            current_frame=round(norm * 100),
+            keyframe_count=result["keyframe_count"],
         )
-    
+
     async def set_frame(self, request: SetTimelineFrameRequest) -> ZBrushResponse:
         """Set the current timeline frame.
         
@@ -47,7 +59,7 @@ class TimelineModule(BaseModule):
         self._check_response(response, "Set timeline frame")
         return ZBrushResponse(
             success=True,
-            message=f"Moved to frame {request.frame}"
+            message=f"Moved to {request.frame}% of the timeline"
         )
     
     async def create_keyframe(self, request: CreateKeyframeRequest) -> ZBrushResponse:

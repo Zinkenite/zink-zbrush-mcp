@@ -337,6 +337,61 @@ class TestBridgeHandlers(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         handler.assert_not_called()
 
+    def test_expired_or_missing_deadline_never_executes(self):
+        for deadline in (None, -1, 0, 0.01, "later", float("nan"), float("inf")):
+            client = MagicMock()
+            command = {"id": "test", "token": self.bridge._token, "type": "undo"}
+            if deadline is not None:
+                command["deadline"] = deadline
+            self.bridge._buffers[client] = bytearray(json.dumps(command) + "\n", "utf-8")
+            self.bridge._drain_client_buffer(client)
+            result = json.loads(bytes(self.bridge._outgoing[client]))
+            self.assertEqual(result["status"], "error")
+            self.assertFalse(self.fake_zbc.pressed)
+
+    def test_missing_map_is_not_reported_as_success(self):
+        with patch.object(self.fake_zbc, "exists", return_value=True), patch.object(
+            self.fake_zbc, "is_enabled", create=True, side_effect=lambda path: "Clone" not in path
+        ):
+            with self.assertRaisesRegex(RuntimeError, "No map"):
+                self.bridge._handle_generate_map("normal")
+            self.assertIn("Tool:Normal Map:Create NormalMap", self.fake_zbc.pressed)
+
+    def test_maps_use_native_controls_and_require_uvs(self):
+        with patch.object(self.fake_zbc, "exists", return_value=True), patch.object(
+            self.fake_zbc, "is_enabled", create=True, return_value=False
+        ) as enabled:
+            with self.assertRaisesRegex(ValueError, "UVs"):
+                self.bridge._handle_generate_map("displacement")
+            self.assertFalse(self.fake_zbc.pressed)
+            enabled.return_value = True
+            self.bridge._handle_generate_map("displacement")
+            self.assertEqual(self.fake_zbc.pressed, ["Tool:Displacement Map:Create DispMap"])
+
+    def test_turntable_preflight_and_camera_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "frame_0003.png"
+            existing.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                self.bridge._handle_render_turntable(tmp, frames=4)
+            self.assertEqual(existing.read_bytes(), b"keep")
+            self.assertFalse(self.fake_zbc.pressed)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.fake_zbc, "press"):
+            original = self.fake_zbc.get_transform()
+            with self.assertRaisesRegex(RuntimeError, "Missing"):
+                self.bridge._handle_render_turntable(tmp, frames=4)
+            self.assertEqual(self.fake_zbc.get_transform(), original)
+
+    def test_unwritten_project_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "did not write"):
+                self.bridge._handle_save_project(str(Path(tmp) / "missing.zpr"))
+
+    def test_zero_steps_cannot_undo(self):
+        with self.assertRaises(ValueError):
+            self.bridge._handle_undo(0)
+        self.assertFalse(self.fake_zbc.pressed)
+
     def test_bad_frames_never_dispatch(self):
         for data in (b"[]\n", b"bad\n", b"\xff\n", b'{"id":"a","type":"undo"}\n',
                      b'{"id":"a","type":"undo","token":"wrong"}\n', b"x" * 129):
@@ -495,6 +550,14 @@ class TestPluginTransport(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.task
 
+    async def test_queue_timeout_never_sends_edit(self):
+        bridge = SocketBridge("127.0.0.1", self.port)
+        async with bridge._lock:
+            with self.assertRaisesRegex(BridgeError, "expired in queue"):
+                await bridge.send_command("undo", timeout=0.01)
+        self.assertFalse(bridge.is_connected())
+        self.assertFalse(mcp_bridge.zbc.pressed)
+
     async def test_real_socket_pump_and_token_rotation(self):
         bridge = SocketBridge("127.0.0.1", self.port, timeout=3)
         self.addAsyncCleanup(bridge.disconnect)
@@ -523,6 +586,28 @@ class TestPluginTransport(unittest.IsolatedAsyncioTestCase):
                 info = json.loads(reply.content[0].text)
                 self.assertTrue(info["is_connected"], info)
                 self.assertEqual(info["bridge_version"], mcp_bridge.BRIDGE_VERSION)
+                for name, args in (
+                    ("get_mesh_info", {"request": {"subtool_index": 500}}),
+                    ("batch_subdivide", {"request": {"subtool_index": 1}}),
+                    ("undo", {"steps": 0}),
+                    ("set_frame", {"request": {"frame": 101}}),
+                    ("generate_map", {"request": {"map_type": "normal", "filepath": "bad.png"}}),
+                ):
+                    failed = await session.call_tool("zbrush_" + name, args)
+                    self.assertTrue(failed.isError, (name, failed.content))
+                self.assertFalse(mcp_bridge.zbc.pressed)
+                doc = await session.call_tool("zbrush_get_document_info", {})
+                self.assertIsNone(json.loads(doc.content[0].text)["modified"])
+                mcp_bridge.zbc.ui.update({"Movie:Modifiers:Playback FPS": 48,
+                                         "Movie:Modifiers:Recording FPS": 24,
+                                         "Movie:Timeline:Duration": 30})
+                reply = await session.call_tool("zbrush_get_timeline_info", {})
+                timeline = json.loads(reply.content[0].text)
+                self.assertEqual(timeline["normalized_time"], 0.25)
+                self.assertEqual(timeline["recording_fps"], 24)
+                self.assertEqual(timeline["playback_fps"], 48)
+                self.assertIsNone(timeline["total_frames"])
+
 
 
 class TestSocketBridgeAndServer(unittest.IsolatedAsyncioTestCase):

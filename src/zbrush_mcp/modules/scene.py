@@ -1,5 +1,6 @@
 """Scene and project management module."""
 
+from pathlib import Path
 from typing import Optional
 
 from ..models import (
@@ -46,13 +47,16 @@ class SceneModule(BaseModule):
         Returns:
             Response indicating success/failure
         """
+        path = Path(request.filepath).resolve()
+        if path.suffix.lower() != ".zpr" or not path.is_file():
+            raise ValueError("Select an existing .zpr project")
         response = await self._send("load_project", {
-            "filepath": request.filepath,
+            "filepath": str(path),
         })
         result = self._check_response(response, "Load project")
         return ZBrushResponse(
             success=True,
-            message=f"Project loaded: {request.filepath}",
+            message="Open command returned. Verify the scene before editing.",
             data=result
         )
     
@@ -65,14 +69,23 @@ class SceneModule(BaseModule):
         Returns:
             Response indicating success/failure
         """
+        path = Path(request.filepath).resolve() if request.filepath is not None else None
+        if path is not None:
+            if path.suffix.lower() != ".zpr":
+                raise ValueError("Save the project to a .zpr file")
+            if path.exists():
+                raise FileExistsError("Choose a new .zpr path to avoid overwriting a project")
         response = await self._send("save_project", {
-            "filepath": request.filepath,
+            "filepath": str(path) if path is not None else None,
             "save_as": request.save_as,
         })
         result = self._check_response(response, "Save project")
+        if path is not None and (not path.is_file() or not path.stat().st_size):
+            raise RuntimeError("Project file was not created")
+        result["file_verified"] = path is not None
         return ZBrushResponse(
             success=True,
-            message="Project saved successfully",
+            message="Project file created" if path else "Save requested. Check ZBrush for confirmation.",
             data=result
         )
     
@@ -88,7 +101,7 @@ class SceneModule(BaseModule):
             width=result.get("width", 0),
             height=result.get("height", 0),
             filepath=result.get("filepath"),
-            modified=result.get("modified", False),
+            modified=result.get("modified") if result.get("save_state_known") else None,
         )
     
     async def set_document_settings(self, request: DocumentSettingsRequest) -> ZBrushResponse:

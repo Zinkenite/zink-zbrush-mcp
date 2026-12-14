@@ -107,7 +107,7 @@ class SocketBridge(ZBrushBridge):
         """Close socket connection."""
         await self._close_stream()
 
-    async def _exchange(self, command_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    async def _exchange(self, command_type: str, params: Dict[str, Any], deadline: float) -> Dict[str, Any]:
         if not self.is_connected():
             await self.connect()
 
@@ -116,12 +116,16 @@ class SocketBridge(ZBrushBridge):
         command = {
             "id": request_id,
             "token": _session_token(self.port),
+            # Both Windows processes share the same monotonic clock.
+            "deadline": deadline,
             "type": command_type,
             "params": params,
         }
         message = json.dumps(command, allow_nan=False).encode("utf-8")
         if len(message) > _MAX_FRAME:
             raise BridgeError("ZBrush command exceeds the 8 MiB limit")
+        if time.monotonic() >= deadline:
+            raise BridgeError(f"Command '{command_type}' expired before transmission. Nothing sent.")
         self._writer.write(message + b"\n")
         await self._writer.drain()
 
@@ -147,12 +151,16 @@ class SocketBridge(ZBrushBridge):
     ) -> Dict[str, Any]:
         """Serialize requests and never replay edits after an ambiguous failure."""
         budget = float(timeout) if timeout is not None else self.timeout
-        async with self._lock:
-            deadline = time.monotonic() + budget
+        deadline = time.monotonic() + budget
+        try:
+            await asyncio.wait_for(self._lock.acquire(), timeout=budget)
+        except asyncio.TimeoutError as exc:
+            raise BridgeError(f"Command '{command_type}' expired in queue. Nothing sent.") from exc
+        try:
             for attempt in range(2):
                 try:
                     return await asyncio.wait_for(
-                        self._exchange(command_type, params or {}), deadline - time.monotonic()
+                        self._exchange(command_type, params or {}, deadline), deadline - time.monotonic()
                     )
                 except asyncio.CancelledError:
                     await self._close_stream()
@@ -161,7 +169,7 @@ class SocketBridge(ZBrushBridge):
                     await self._close_stream()
                     raise BridgeError(
                         f"Command '{command_type}' timed out after {budget}s. "
-                        "It may still finish in ZBrush. Check before retrying."
+                        "Check ZBrush for a blocking dialog. A started operation may still finish. Inspect before retrying."
                     ) from exc
                 except BridgeError:
                     await self._close_stream()
@@ -173,6 +181,9 @@ class SocketBridge(ZBrushBridge):
                     raise BridgeError(
                         f"Command '{command_type}' failed: {exc}. Check ZBrush before retrying."
                     ) from exc
+
+        finally:
+            self._lock.release()
 
     def is_connected(self) -> bool:
         """Check if socket is connected."""

@@ -131,7 +131,7 @@ class DocumentInfo(BaseModel):
     width: int = Field(..., description="Document width")
     height: int = Field(..., description="Document height")
     filepath: Optional[str] = Field(None, description="Current project filepath")
-    modified: bool = Field(False, description="Whether document has unsaved changes")
+    modified: Optional[bool] = Field(None, description="Whether document has unsaved changes")
 
 
 # =============================================================================
@@ -482,20 +482,24 @@ class ExportMeshRequest(BaseModel):
 
 class TimelineInfo(BaseModel):
     """Information about the timeline."""
-    current_frame: int = Field(..., description="Current frame number")
-    total_frames: int = Field(..., description="Total number of frames")
+    recording_fps: Optional[float] = None
+    playback_fps: Optional[float] = None
+    duration_seconds: Optional[float] = None
+    normalized_time: float = Field(..., ge=0, le=1)
+    current_frame: int = Field(..., description="Legacy percentage position")
+    total_frames: Optional[int] = Field(None, description="Total number of frames")
     keyframe_count: int = Field(..., description="Number of keyframes")
-    fps: int = Field(..., description="Frames per second")
+    fps: Optional[float] = Field(None, description="Frames per second")
 
 
 class SetTimelineFrameRequest(BaseModel):
     """Request to set timeline frame."""
-    frame: int = Field(..., ge=0, description="Frame number to go to")
+    frame: int = Field(..., ge=0, le=100, description="Timeline percentage")
 
 
 class CreateKeyframeRequest(BaseModel):
     """Request to create a keyframe."""
-    frame: Optional[int] = Field(None, description="Frame number (None=current frame)")
+    frame: Optional[int] = Field(None, ge=0, le=100, description="Timeline percentage")
     subtool_index: Optional[int] = Field(None, description="Subtool index (None=current)")
 
 
