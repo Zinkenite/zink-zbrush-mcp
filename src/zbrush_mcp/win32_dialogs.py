@@ -7,10 +7,14 @@ import ctypes.wintypes as wintypes
 import os
 import re
 import threading
-from typing import Any, Dict, List, Set
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 _WM_SETTEXT = 0x000C
+_WM_KEYDOWN = 0x0100
+_WM_KEYUP = 0x0101
 _BM_CLICK = 0x00F5
+_VK_RETURN = 0x0D
 _IDOK = 1
 _IDYES = 6
 _SMTO_ABORTIFHUNG = 0x0002
@@ -81,6 +85,9 @@ if os.name == "nt":
 
     _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     _user32.PostMessageW.restype = wintypes.BOOL
+
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
 else:
     _user32 = None
 
@@ -126,6 +133,44 @@ def _find_zbrush_dialogs(zbrush_pid: int) -> List[int]:
     cb = _WNDENUMPROC(_callback)
     _user32.EnumWindows(cb, 0)
     return matches
+
+
+def _find_zbrush_main_window(zbrush_pid: int) -> int:
+    """Return the largest visible non-dialog top-level window HWND owned by zbrush_pid."""
+    best_hwnd = 0
+    best_area = 0
+
+    def _callback(hwnd, _lparam):
+        nonlocal best_hwnd, best_area
+        if _user32.IsWindowVisible(hwnd):
+            pid = wintypes.DWORD(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == zbrush_pid and _get_class_name(hwnd) != "#32770":
+                rect = wintypes.RECT()
+                if _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+                    if area > best_area:
+                        best_area = area
+                        best_hwnd = int(hwnd)
+        return True
+
+    cb = _WNDENUMPROC(_callback)
+    _user32.EnumWindows(cb, 0)
+    return best_hwnd
+
+
+def _scan_dir_changes(out_dir: str, before_snapshot: Dict[str, Tuple[int, int]]) -> Dict[str, Tuple[int, int]]:
+    """Return {name: (mtime_ns, size)} for non-empty files added or modified since before_snapshot."""
+    if not out_dir or not os.path.isdir(out_dir):
+        return {}
+    changes: Dict[str, Tuple[int, int]] = {}
+    for entry in os.scandir(out_dir):
+        if entry.is_file():
+            st = entry.stat()
+            meta = (st.st_mtime_ns, st.st_size)
+            if st.st_size > 0 and before_snapshot.get(entry.name) != meta:
+                changes[entry.name] = meta
+    return changes
 
 
 def _collect_dialog_body_text(dialog_hwnd: int) -> str:
@@ -196,8 +241,12 @@ def auto_fill_zbrush_save_dialog(
     poll_interval: float = 0.15,
     *,
     kind: str = "maps",
+    before_snapshot: Optional[Dict[str, Tuple[int, int]]] = None,
+    dismiss_completion_note: bool = False,
+    completion_settle_seconds: float = 3.0,
+    dismiss_retry_interval: float = 2.0,
 ) -> Dict[str, Any]:
-    """Watch for ZBrush Save/Overwrite dialogs and confirm them automatically.
+    """Watch for ZBrush Save/Overwrite dialogs (and optional completion notes) and confirm them.
 
     Runs in a worker thread while a blocking ZBrush plugin command (such as
     Multi Map Exporter's Create All Maps or FBX Export) executes
@@ -205,17 +254,23 @@ def auto_fill_zbrush_save_dialog(
     """
     stats.setdefault("save_dialogs_handled", 0)
     stats.setdefault("overwrite_dialogs_handled", 0)
+    stats.setdefault("completion_notes_dismissed", 0)
     stats.setdefault("titles", [])
 
     if os.name != "nt" or _user32 is None or not zbrush_pid:
         return stats
 
     norm_path = os.path.normpath(filepath)
+    out_dir = os.path.dirname(norm_path)
     handled_hwnds: Set[int] = set()
+    last_changes: Dict[str, Tuple[int, int]] = {}
+    last_change_ts = 0.0
+    last_dismiss_ts = 0.0
 
     while not stop_event.is_set():
         try:
-            for hwnd in _find_zbrush_dialogs(zbrush_pid):
+            dialogs = _find_zbrush_dialogs(zbrush_pid)
+            for hwnd in dialogs:
                 if stop_event.is_set() or hwnd in handled_hwnds:
                     continue
 
@@ -252,6 +307,30 @@ def auto_fill_zbrush_save_dialog(
                         handled_hwnds.add(hwnd)
                         stats["overwrite_dialogs_handled"] += 1
                         stats["titles"].append(title)
+
+            if (
+                dismiss_completion_note
+                and stats["save_dialogs_handled"]
+                and before_snapshot is not None
+                and not dialogs
+                and not stop_event.is_set()
+            ):
+                now = time.monotonic()
+                changes = _scan_dir_changes(out_dir, before_snapshot)
+                if changes != last_changes:
+                    last_changes = changes
+                    last_change_ts = now
+                elif (
+                    changes
+                    and (now - last_change_ts) >= completion_settle_seconds
+                    and (now - last_dismiss_ts) >= dismiss_retry_interval
+                ):
+                    main_hwnd = _find_zbrush_main_window(zbrush_pid)
+                    if main_hwnd:
+                        _user32.PostMessageW(main_hwnd, _WM_KEYDOWN, _VK_RETURN, 0)
+                        _user32.PostMessageW(main_hwnd, _WM_KEYUP, _VK_RETURN, 0)
+                        stats["completion_notes_dismissed"] += 1
+                        last_dismiss_ts = now
         except Exception as e:
             stats["last_error"] = str(e)
 

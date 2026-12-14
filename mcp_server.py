@@ -18,6 +18,7 @@ import json
 import logging
 from functools import wraps
 import os
+import re
 import tempfile
 import threading
 import time
@@ -1659,18 +1660,54 @@ if os.getenv("ZBRUSH_MCP_ALLOW_PYTHON") == "1":
     register_tool(zbrush_execute_python)
 
 
+_UDIM_FILENAME_RE = re.compile(r"^(.*?)([._])(1\d{3})(\.[^.]+)$")
+
+
+def _collect_exported_files(out_dir: str, before_snapshot: dict) -> List[dict]:
+    """Return sorted metadata dicts for non-empty files added or modified in out_dir."""
+    exported_files: List[dict] = []
+    if out_dir and os.path.isdir(out_dir):
+        for entry in sorted(os.scandir(out_dir), key=lambda e: e.name):
+            if entry.is_file():
+                st = entry.stat()
+                prev_meta = before_snapshot.get(entry.name)
+                if st.st_size and (prev_meta is None or (st.st_mtime_ns, st.st_size) != prev_meta):
+                    exported_files.append({
+                        "name": entry.name,
+                        "path": entry.path,
+                        "size": st.st_size,
+                    })
+    return exported_files
+
+
+def _detect_udim_patterns(exported_files: List[dict]) -> List[str]:
+    """Extract deduplicated <UDIM> file path patterns from exported UDIM tile paths."""
+    patterns: List[str] = []
+    seen = set()
+    for item in exported_files:
+        path = item.get("path", "")
+        match = _UDIM_FILENAME_RE.match(path)
+        if match:
+            pattern = f"{match.group(1)}{match.group(2)}<UDIM>{match.group(4)}"
+            if pattern not in seen:
+                seen.add(pattern)
+                patterns.append(pattern)
+    return sorted(patterns)
+
+
 @register_tool
 @_exclusive_export
 async def zbrush_multi_map_export(
     output_filepath: str,
     subtool_index: Optional[int] = None,
     overwrite: bool = False,
-    timeout: float = 300.0,
+    timeout: float = 150.0,
     ctx: Context = None,
 ) -> dict:
-    """Run Multi Map Exporter in a dedicated output folder. Dismiss its completion note in ZBrush.
+    """Run Multi Map Exporter in a dedicated output folder and auto-confirm dialogs and completion notes.
 
-    The watcher fills the native save dialog. Check the output directory before retrying a timeout.
+    Returns exported files and detected <UDIM> path patterns (even if the ZBrush command times out
+    after writing files). Default timeout is 150s so results return within typical MCP transport limits.
     """
     client = ctx.request_context.lifespan_context.client
     output_filepath = os.path.abspath(output_filepath)
@@ -1680,6 +1717,7 @@ async def zbrush_multi_map_export(
 
     stop_event = threading.Event()
     dialog_stats: dict = {}
+    before_snapshot: dict = {}
     watcher_thread: Optional[threading.Thread] = None
 
     try:
@@ -1688,7 +1726,6 @@ async def zbrush_multi_map_export(
         if not zbrush_pid:
             return {"success": False, "error": "ZBrush bridge did not report PID; reload mcp_bridge.py in ZBrush."}
 
-        before_snapshot: dict = {}
         if out_dir and os.path.isdir(out_dir):
             for entry in os.scandir(out_dir):
                 if entry.is_file():
@@ -1698,6 +1735,7 @@ async def zbrush_multi_map_export(
         watcher_thread = threading.Thread(
             target=auto_fill_zbrush_save_dialog,
             args=(zbrush_pid, output_filepath, overwrite, stop_event, dialog_stats),
+            kwargs={"before_snapshot": before_snapshot, "dismiss_completion_note": True},
             daemon=True,
         )
         watcher_thread.start()
@@ -1708,35 +1746,45 @@ async def zbrush_multi_map_export(
             timeout=timeout,
         )
         if press_resp.get("status") == "error":
+            exported_files = _collect_exported_files(out_dir, before_snapshot)
             return {
                 "success": False,
                 "error": press_resp.get("message", "Multi Map Exporter failed"),
+                "output_dir": out_dir,
+                "exported_files": exported_files,
+                "udim_patterns": _detect_udim_patterns(exported_files),
                 "dialog_stats": dialog_stats,
             }
 
-        exported_files = []
-        if out_dir and os.path.isdir(out_dir):
-            for entry in sorted(os.scandir(out_dir), key=lambda e: e.name):
-                if entry.is_file():
-                    st = entry.stat()
-                    prev_meta = before_snapshot.get(entry.name)
-                    if st.st_size and (prev_meta is None or (st.st_mtime_ns, st.st_size) != prev_meta):
-                        exported_files.append({
-                            "name": entry.name,
-                            "path": entry.path,
-                            "size": st.st_size,
-                        })
+        exported_files = _collect_exported_files(out_dir, before_snapshot)
+        udim_patterns = _detect_udim_patterns(exported_files)
 
         return {
             "success": bool(exported_files),
             **({} if exported_files else {"error": "No new or modified output files detected"}),
             "output_dir": out_dir,
             "exported_files": exported_files,
+            "udim_patterns": udim_patterns,
             "dialog_stats": dialog_stats,
         }
     except Exception as e:
         logger.error(f"Multi Map Exporter failed: {e}")
-        return {"success": False, "error": str(e), "dialog_stats": dialog_stats}
+        exported_files = _collect_exported_files(out_dir, before_snapshot)
+        udim_patterns = _detect_udim_patterns(exported_files)
+        result = {
+            "success": False,
+            "error": str(e),
+            "output_dir": out_dir,
+            "exported_files": exported_files,
+            "udim_patterns": udim_patterns,
+            "dialog_stats": dialog_stats,
+        }
+        if exported_files:
+            result["hint"] = (
+                "Output files were written before the command failed or timed out; "
+                "ZBrush may still have an open completion note or modal dialog."
+            )
+        return result
     finally:
         stop_event.set()
         if watcher_thread is not None:

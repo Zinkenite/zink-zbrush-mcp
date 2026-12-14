@@ -9,6 +9,7 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 from pathlib import Path
@@ -797,6 +798,137 @@ class TestSocketBridgeAndServer(unittest.IsolatedAsyncioTestCase):
         r2 = await mcp_server.zbrush_set_ui_value("Invalid:Path", 1.0, ctx)
         self.assertFalse(r1["success"])
         self.assertFalse(r2["success"])
+
+    def test_detect_udim_patterns(self):
+        import mcp_server
+
+        files = [
+            {"path": r"F:\tex\body_disp_disp.1001.exr"},
+            {"path": r"F:\tex\body_disp_disp.1002.exr"},
+            {"path": r"F:\tex\horns_disp_1001.tif"},
+            {"path": r"F:\tex\single_map.tif"},
+        ]
+        self.assertEqual(
+            mcp_server._detect_udim_patterns(files),
+            [
+                r"F:\tex\body_disp_disp.<UDIM>.exr",
+                r"F:\tex\horns_disp_<UDIM>.tif",
+            ],
+        )
+
+    def test_auto_fill_dismisses_completion_note_after_files_settle(self):
+        from zbrush_mcp import win32_dialogs as dialogs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "body_disp.tif"
+            before = {}
+            stats = {"save_dialogs_handled": 1}
+            stop_event = threading.Event()
+            posted = []
+
+            def fake_post(hwnd, msg, wparam, lparam):
+                posted.append((hwnd, msg, wparam, lparam))
+                if msg == dialogs._WM_KEYUP:
+                    stop_event.set()
+                return True
+
+            (Path(tmp) / "body_disp_disp.1001.exr").write_bytes(b"exr-data")
+
+            with patch.object(dialogs, "_find_zbrush_dialogs", return_value=[]), patch.object(
+                dialogs, "_find_zbrush_main_window", return_value=4242
+            ), patch.object(dialogs._user32, "PostMessageW", side_effect=fake_post):
+                result = dialogs.auto_fill_zbrush_save_dialog(
+                    1234,
+                    str(target),
+                    True,
+                    stop_event,
+                    stats,
+                    poll_interval=0.01,
+                    before_snapshot=before,
+                    dismiss_completion_note=True,
+                    completion_settle_seconds=0.03,
+                    dismiss_retry_interval=0.1,
+                )
+
+            self.assertEqual(result["completion_notes_dismissed"], 1)
+            self.assertEqual(
+                posted,
+                [
+                    (4242, dialogs._WM_KEYDOWN, dialogs._VK_RETURN, 0),
+                    (4242, dialogs._WM_KEYUP, dialogs._VK_RETURN, 0),
+                ],
+            )
+
+    def test_auto_fill_does_not_dismiss_without_save_dialog_or_files(self):
+        from zbrush_mcp import win32_dialogs as dialogs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "body_disp.tif"
+            stop_event = threading.Event()
+            stats = {}
+            posted = []
+
+            def stop_soon(*_args, **_kwargs):
+                stop_event.set()
+                return 4242
+
+            with patch.object(dialogs, "_find_zbrush_dialogs", return_value=[]), patch.object(
+                dialogs, "_find_zbrush_main_window", side_effect=stop_soon
+            ), patch.object(dialogs._user32, "PostMessageW", side_effect=lambda *a: posted.append(a) or True):
+                threading.Timer(0.06, stop_event.set).start()
+                result = dialogs.auto_fill_zbrush_save_dialog(
+                    1234,
+                    str(target),
+                    True,
+                    stop_event,
+                    stats,
+                    poll_interval=0.01,
+                    before_snapshot={},
+                    dismiss_completion_note=True,
+                    completion_settle_seconds=0.02,
+                )
+
+            self.assertEqual(result["completion_notes_dismissed"], 0)
+            self.assertEqual(posted, [])
+
+    async def test_multi_map_export_timeout_reports_written_files_and_udims(self):
+        import inspect
+        import mcp_server
+
+        sig = inspect.signature(mcp_server.zbrush_multi_map_export)
+        self.assertEqual(sig.parameters["timeout"].default, 150.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "body_disp.tif"
+
+            class TimeoutClient:
+                async def get_info(self):
+                    return SimpleNamespace(pid=9999)
+
+                async def execute_raw(self, cmd, params=None, timeout=None):
+                    (Path(tmp) / "body_disp_disp.1001.exr").write_bytes(b"tile1")
+                    (Path(tmp) / "body_disp_disp.1002.exr").write_bytes(b"tile2")
+                    raise TimeoutError("timed out waiting for ZBrush")
+
+            ctx = SimpleNamespace(
+                request_context=SimpleNamespace(lifespan_context=SimpleNamespace(client=TimeoutClient()))
+            )
+            with patch.object(mcp_server, "auto_fill_zbrush_save_dialog"):
+                res = await mcp_server.zbrush_multi_map_export(
+                    output_filepath=str(out_path),
+                    subtool_index=0,
+                    overwrite=True,
+                    ctx=ctx,
+                )
+
+            self.assertFalse(res["success"])
+            self.assertEqual(len(res["exported_files"]), 2)
+            self.assertEqual(
+                res["udim_patterns"],
+                [str(Path(tmp) / "body_disp_disp.<UDIM>.exr")],
+            )
+            self.assertIn("hint", res)
+            self.assertIn("completion note", res["hint"])
 
 
 if __name__ == "__main__":
