@@ -89,9 +89,24 @@ class Geometry(unittest.TestCase):
         self.assertEqual(self.sdk.levels, [4, 4])
         self.assertEqual(self.sdk.items, [OBJ, OBJ.replace(b"1 0 0", b"8 9 10")])
 
+    def test_stale_source(self):
+        data = self.run_mesh("read", str(self.file))
+        self.sdk.items[0] = OBJ.replace(b"1 0 0", b"2 0 0")
+        with self.assertRaisesRegex(ValueError, "Source changed"):
+            self.run_mesh("update", str(self.file), source_state=data["source_state"])
+        with self.assertRaisesRegex(ValueError, "source_state"):
+            self.run_mesh("update", str(self.file), duplicate=False)
+        self.assertEqual(len(self.sdk.items), 1)
+
+    def test_preflight(self):
+        result = self.b._handlers["validate_batch"]([{"action":"duplicate_subtool"}])
+        self.assertTrue(result["valid"])
+        self.assertEqual(len(self.sdk.items), 1)
+
     def test_in_place(self):
+        state = self.run_mesh("groups")["source_state"]
         self.file.write_bytes(OBJ.replace(b"1 0 0", b"7 0 0"))
-        self.run_mesh("update", str(self.file), duplicate=False)
+        self.run_mesh("update", str(self.file), duplicate=False, source_state=state)
         self.assertEqual(self.sdk.items, [self.file.read_bytes()])
         self.assertEqual(self.sdk.levels, [4])
 

@@ -34,7 +34,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "2.2.0"
+BRIDGE_VERSION = "2.3.0"
 
 
 _MAX_FRAME = 8 * 1024 * 1024
@@ -365,6 +365,7 @@ class ZBrushMCPBridge:
             "mesh_transfer": self._mesh_transfer,
             "capture_views": self._capture_views,
             "batch_commands": self._batch_commands,
+            "validate_batch": lambda commands: self._batch_commands(commands, validate_only=True),
             # System
             "get_zbrush_info": self._handle_get_zbrush_info,
             "press": self._handle_press,
@@ -2354,7 +2355,7 @@ class ZBrushMCPBridge:
         return index
 
     def _mesh_transfer(self, mode, filepath=None, subtool_index=None, positions=None,
-                       indices=None, duplicate=True, topology=None):
+                       indices=None, duplicate=True, topology=None, source_state=None):
         if mode not in ("append", "update", "positions", "mask", "read", "groups"):
             raise ValueError("Unknown mesh operation")
         if type(duplicate) is not bool:
@@ -2383,6 +2384,16 @@ class ZBrushMCPBridge:
                     points, meta = _obj(base)
                     if counts != [meta["vertices"], meta["faces"]]:
                         raise ValueError("Incomplete export. Check visibility and OBJ export options")
+                    identity = zbc.get_subtool_id()
+                    state_hash = hashlib.sha256(f"{os.getpid()}:{identity}:{meta['topology']}".encode())
+                    import struct
+                    for point in points:
+                        state_hash.update(struct.pack("<3d", *point))
+                    meta.update(source_state=state_hash.hexdigest(), source_id=identity)
+                    if source_state is not None and source_state != meta["source_state"]:
+                        raise ValueError("Source changed. Read the mesh again before editing")
+                    if mode in ("positions", "update") and not duplicate and not source_state:
+                        raise ValueError("In-place edits require source_state from get_mesh_data")
                     if topology is not None and meta["topology"] != topology:
                         raise ValueError("Stale topology token")
                 if mode in ("read", "groups"):
@@ -2498,7 +2509,7 @@ class ZBrushMCPBridge:
             zbc.set_transform(*previous[:9])
         return {"files": paths}
 
-    def _batch_commands(self, commands, deadline=None):
+    def _batch_commands(self, commands, deadline=None, validate_only=False):
         import inspect
         allowed = {"get_mesh_info", "get_active_subtool", "list_subtools", "select_subtool",
                    "duplicate_subtool", "set_subdiv", "set_subtool_visibility", "get_transform",
@@ -2524,6 +2535,9 @@ class ZBrushMCPBridge:
             if name == "duplicate_subtool" and params.get("new_name"):
                 raise ValueError("Batch duplication does not support renaming")
             inspect.signature(self._handlers[name]).bind(**params)
+        if validate_only:
+            return {"valid": True, "actions": [c["action"] for c in commands],
+                    "scope": "Signatures only. Scene state and files unchecked. No rollback."}
         results = []
         for item in commands:
             start = time.monotonic()

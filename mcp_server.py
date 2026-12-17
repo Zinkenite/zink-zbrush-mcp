@@ -14,6 +14,7 @@ Environment Variables:
 """
 
 import asyncio
+from collections import deque
 import json
 import logging
 from functools import wraps
@@ -488,14 +489,32 @@ async def lifespan(server: FastMCP) -> AsyncIterator[MCPContext]:
 mcp = FastMCP("ZBrush", lifespan=lifespan)
 
 
+_history = deque(maxlen=100)
+
+
 def register_tool(fn):
     """Preserve direct Python results but signal failed tool calls to MCP clients."""
     @wraps(fn)
     async def invoke(*args, **kwargs):
-        result = await fn(*args, **kwargs)
+        started = time.monotonic()
+        record = {"tool": fn.__name__, "started": time.time(), "status": "in_progress"}
+        if fn.__name__ != "zbrush_get_operation_history":
+            _history.append(record)
+        try:
+            result = await fn(*args, **kwargs)
+        except asyncio.CancelledError:
+            record["status"] = "wait_cancelled"
+            raise
+        except Exception:
+            record["status"] = "error"
+            raise
+        finally:
+            record["duration_ms"] = round((time.monotonic()-started)*1000, 2)
+        record["status"] = "returned"
         if isinstance(result, dict) and (
             result.get("error") or result.get("success") is False or result.get("failed", 0)
         ):
+            record["status"] = "error"
             # Keep per-item failures for partial batches. Never replay completed edits.
             raise RuntimeError(json.dumps(result, ensure_ascii=False))
         return result
@@ -558,25 +577,25 @@ async def zbrush_get_polygroups(ctx: Context, subtool_index: Optional[int] = Non
 
 @register_tool
 async def zbrush_update_mesh(filepath: str, ctx: Context, subtool_index: Optional[int] = None,
-                             duplicate: bool = True, topology: Optional[str] = None) -> dict:
-    """Transfer positions from matching OBJ, preserving source connectivity and subdivision levels."""
-    return await _geometry(ctx, mode="update", filepath=filepath, subtool_index=subtool_index,
+                             duplicate: bool = True, topology: Optional[str] = None, source_state: Optional[str] = None) -> dict:
+    """Transfer positions from matching OBJ, using source_state from get_mesh_data to guard against stale edits (required in place)."""
+    return await _geometry(ctx, source_state=source_state, mode="update", filepath=filepath, subtool_index=subtool_index,
                            duplicate=duplicate, topology=topology)
 
 
 @register_tool
 async def zbrush_set_vertex_positions(positions: List[VertexEdit], topology: str, ctx: Context,
-                                       subtool_index: Optional[int] = None, duplicate: bool = True) -> dict:
-    """Set zero-based OBJ positions in export coordinates. Use get_mesh_data's topology token."""
-    return await _geometry(ctx, mode="positions", positions=[p.model_dump() for p in positions],
+                                       subtool_index: Optional[int] = None, duplicate: bool = True, source_state: Optional[str] = None) -> dict:
+    """Set zero-based OBJ positions in export coordinates. In-place edits require source_state from get_mesh_data."""
+    return await _geometry(ctx, source_state=source_state, mode="positions", positions=[p.model_dump() for p in positions],
                            topology=topology, subtool_index=subtool_index, duplicate=duplicate)
 
 
 @register_tool
 async def zbrush_mask_by_vertices(indices: List[int], topology: str, ctx: Context,
-                                  subtool_index: Optional[int] = None) -> dict:
+                                  subtool_index: Optional[int] = None, source_state: Optional[str] = None) -> dict:
     """Experimental GoZ mask on a duplicate. Zero-based base points. Inspect mask before editing."""
-    return await _geometry(ctx, mode="mask", indices=indices, topology=topology, subtool_index=subtool_index)
+    return await _geometry(ctx, source_state=source_state, mode="mask", indices=indices, topology=topology, subtool_index=subtool_index)
 
 
 @register_tool
@@ -1767,7 +1786,10 @@ def _collect_exported_files(out_dir: str, before_snapshot: dict) -> List[dict]:
     exported_files: List[dict] = []
     if out_dir and os.path.isdir(out_dir):
         for entry in sorted(os.scandir(out_dir), key=lambda e: e.name):
-            if entry.is_file():
+            if entry.is_file() and entry.name.lower().endswith((
+                ".exr", ".tif", ".tiff", ".png", ".psd", ".jpg", ".jpeg", ".bmp",
+                ".tga", ".obj", ".mtl", ".fbx", ".ma", ".map", ".hdr", ".goz"
+            )):
                 st = entry.stat()
                 prev_meta = before_snapshot.get(entry.name)
                 if st.st_size and (prev_meta is None or (st.st_mtime_ns, st.st_size) != prev_meta):
@@ -2017,6 +2039,23 @@ async def zbrush_set_mme_settings(settings: dict, ctx: Context = None) -> dict:
 # =============================================================================
 # Main
 # =============================================================================
+
+@register_tool
+async def zbrush_get_operation_history() -> dict:
+    """Last 100 MCP calls in this process, without arguments. Status describes RPC, not scene state."""
+    return {"calls": list(_history)}
+
+
+@register_tool
+async def zbrush_validate_batch(commands: List[BridgeStep], ctx: Context) -> dict:
+    """Check allowed operations and signatures without executing. Does not check scene state."""
+    # A previous bridge must never interpret validation as an edit.
+    return await _geometry(ctx, "validate_batch", commands=[c.model_dump() for c in commands])
+
+
+from src.zbrush_mcp.studio import register_studio
+register_studio(register_tool, _geometry, zbrush_get_info)
+
 
 def main():
     """Run the ZBrush MCP server."""

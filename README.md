@@ -2,6 +2,11 @@
 
 Connect ZBrush 2026 on Windows to an AI assistant through the Model Context Protocol (MCP). A compatible client can inspect the open sculpt, run ZBrush tools, and automate repetitive work like preparing subtools for export.
 
+## Version 2.3
+
+Install the updated requirements in the server environment and replace the standalone bridge. After restarting both processes, run `zbrush_get_capabilities` and check that `matched` is true. In-place geometry edits now require the `source_state` returned by a fresh mesh read. See [the geometry guide](GEOMETRY.md) for selections, offline previews, jobs, file handoff and limitations.
+
+
 The MCP client launches the Python server over standard input and output. The server talks to a local bridge running inside ZBrush, where commands use the ZBrush Python SDK.
 
 ## What you can do
