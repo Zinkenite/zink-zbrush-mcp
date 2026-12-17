@@ -13,7 +13,27 @@ The MCP client launches the Python server over standard input and output. The se
 | Prepare geometry | Subdivide, decimate, remesh with DynaMesh or ZRemesher, and batch-process subtools. |
 | Review and export | Apply materials and Polypaint fills, capture BPR renders, save turntable frames, export OBJ, FBX, or STL meshes, and run Multi Map Exporter. |
 
-See [Geometry workflows](GEOMETRY.md) for OBJ import, verified mesh updates, NPZ export, experimental vertex masks, checkpoints, multi-view capture, dialog diagnostics and timed batches. Upgrade the server and bridge together.
+## What's new in 2.2.0
+
+This release adds 11 tools for a total of 78. You can now export a base mesh, edit it externally, and transfer the new positions to a duplicate while checking topology and subdivision levels.
+
+| Task | MCP tools |
+| --- | --- |
+| Add a prop as a separate subtool | `zbrush_import_mesh`, `zbrush_append_mesh` |
+| Read base geometry and exported groups | `zbrush_get_mesh_data` (OBJ or NPZ), `zbrush_get_polygroups` |
+| Apply a matching OBJ or individual vertex edits | `zbrush_update_mesh`, `zbrush_set_vertex_positions` |
+| Mask selected points on a duplicate | `zbrush_mask_by_vertices` (experimental GoZ support) |
+| Run up to 32 ordered operations and report timings | `zbrush_batch_commands` |
+| Save multiple views or a new project copy | `zbrush_capture_views`, `zbrush_create_checkpoint` |
+| Inspect standard Windows dialogs | `zbrush_get_dialog_state` |
+
+See [Geometry workflows](GEOMETRY.md) for example requests, file formats, verification checks and a live acceptance checklist. The new SDK workflows have automated mock coverage. Test imports and masks on a disposable project before using them on production sculpts.
+
+### Upgrading from 2.1
+
+1. Save your work and close ZBrush. Update the server checkout on `main` with `git pull --ff-only` and rerun the dependency installation below.
+2. Replace the installed copy of [mcp_bridge.py](zbrush_plugin/mcp_bridge.py) at the path used by your existing startup script.
+3. Restart ZBrush and your MCP client. Ask the client to run `zbrush_get_info` and confirm that the bridge reports `2.2.0`.
 
 ## Getting started
 
@@ -59,6 +79,10 @@ With a project open in ZBrush, try asking your assistant to do one of the follow
 - “List the visible subtools and tell me which has the most polygons.”
 - “Frame the active subtool and show me the viewport.”
 - “Export the active subtool as an OBJ to `C:\Exports\sculpt.obj`.”
+- “Append `C:\Exports\chair.obj` as a separate subtool using the current subtool's scale.”
+- “Capture front, left and three-quarter views in a new directory at `C:\Exports\review-01`.”
+
+For OBJ imports, use triangles and quads. For pose updates, keep the same vertex order and face connectivity. Save a checkpoint first. A failed batch can leave earlier edits in place.
 
 Some FBX and Multi Map Exporter operations can prompt for input in the ZBrush window. Use a fresh output directory for exports that generate multiple files.
 
