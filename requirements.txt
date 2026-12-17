@@ -5,3 +5,4 @@ Pillow>=10
 numpy>=1.24
 scipy>=1.10
 trimesh>=4
+rtree>=1.2

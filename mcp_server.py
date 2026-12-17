@@ -505,6 +505,15 @@ def register_tool(fn):
         except asyncio.CancelledError:
             record["status"] = "wait_cancelled"
             raise
+        except (ValueError, KeyError, IndexError, OSError) as exc:
+            record["status"] = "error"
+            if fn.__module__.endswith(".sessions"):
+                code, _, detail = str(exc).partition(":")
+                if code not in {"SESSION_MISSING", "CACHE_LIMIT", "STALE_REVISION", "QUALITY_GATE"}:
+                    code, detail = "SESSION_INPUT", str(exc)
+                raise RuntimeError(json.dumps({"code":code, "message":detail.strip(),
+                    "recovery":"Inspect open sessions, names, revision and file paths before retrying."})) from exc
+            raise
         except Exception:
             record["status"] = "error"
             raise
@@ -519,7 +528,34 @@ def register_tool(fn):
             raise RuntimeError(json.dumps(result, ensure_ascii=False))
         return result
 
-    mcp.tool()(invoke)
+    from mcp.types import ToolAnnotations
+    profile = os.getenv("ZBRUSH_TOOL_PROFILE", "advanced")
+    name = fn.__name__.removeprefix("zbrush_")
+    common = {"get_capabilities", "get_info", "get_mesh_info", "get_active_subtool",
+              "list_subtools", "select_subtool", "see_viewport", "create_checkpoint",
+              "get_dialog_state", "get_operation_history", "list_mesh_sessions", "undo", "redo"}
+    categories = {
+        "essential": (),
+        "procedural": ("primitive", "append_mesh", "import_mesh", "analyze_mesh"),
+        "geometry": ("mesh", "geometry", "selection", "region", "surface", "session",
+                     "camera", "sculpt", "reference", "analysis", "job", "workflow", "raycast"),
+        "sculpting": ("brush", "stroke", "mask", "sculpt", "surface", "region", "session",
+                      "symmetry", "camera", "analysis", "reference", "subdiv"),
+        "production": ("export", "map", "painter", "batch", "render", "capture", "mme",
+                       "subtool", "validate", "workflow", "session", "project"),
+    }
+    if profile != "advanced":
+        if profile not in categories:
+            raise ValueError("Invalid ZBRUSH_TOOL_PROFILE")
+        if name not in common and not any(k in name for k in categories[profile]):
+            return fn
+    readonly = name.startswith(("list_", "get_")) and name not in {"get_mesh_data","get_polygroups"}
+    readonly |= name in {"analyze_mesh","compare_geometry","raycast","camera_query",
+                         "surface_query","validate_sculpt","validate_batch","match_reference"}
+    destructive = name in {"delete_subtool", "load_project", "new_document", "update_mesh",
+                           "set_vertex_positions", "mesh_session", "batch_commands", "execute_python",
+                           "decimate", "dynamesh", "zremesher", "press_button", "batch_decimate"}
+    mcp.tool(annotations=ToolAnnotations(readOnlyHint=readonly, destructiveHint=destructive or None))(invoke)
     return fn
 
 
@@ -2043,7 +2079,12 @@ async def zbrush_set_mme_settings(settings: dict, ctx: Context = None) -> dict:
 @register_tool
 async def zbrush_get_operation_history() -> dict:
     """Last 100 MCP calls in this process, without arguments. Status describes RPC, not scene state."""
-    return {"calls": list(_history)}
+    from statistics import median
+    completed = {}
+    for item in _history:
+        if item["status"] == "returned":
+            completed.setdefault(item["tool"], []).append(item["duration_ms"])
+    return {"calls": list(_history), "observed_median_ms": {k:median(v) for k,v in completed.items()}}
 
 
 @register_tool
@@ -2055,6 +2096,8 @@ async def zbrush_validate_batch(commands: List[BridgeStep], ctx: Context) -> dic
 
 from src.zbrush_mcp.studio import register_studio
 register_studio(register_tool, _geometry, zbrush_get_info)
+from src.zbrush_mcp.sessions import register_sessions
+register_sessions(register_tool, _geometry)
 
 
 def main():

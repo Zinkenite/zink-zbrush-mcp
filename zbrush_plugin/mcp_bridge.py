@@ -34,7 +34,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "2.3.0"
+BRIDGE_VERSION = "2.4.0"
 
 
 _MAX_FRAME = 8 * 1024 * 1024
