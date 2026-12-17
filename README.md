@@ -13,6 +13,8 @@ The MCP client launches the Python server over standard input and output. The se
 | Prepare geometry | Subdivide, decimate, remesh with DynaMesh or ZRemesher, and batch-process subtools. |
 | Review and export | Apply materials and Polypaint fills, capture BPR renders, save turntable frames, export OBJ, FBX, or STL meshes, and run Multi Map Exporter. |
 
+See [Geometry workflows](GEOMETRY.md) for OBJ import, verified mesh updates, NPZ export, experimental vertex masks, checkpoints, multi-view capture, dialog diagnostics and timed batches. Upgrade the server and bridge together.
+
 ## Getting started
 
 You’ll need Windows, ZBrush 2026 with its Python SDK, Python 3.10 or later, and an MCP client that supports local stdio servers. Run ZBrush and the MCP client under the same Windows account.

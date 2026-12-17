@@ -113,6 +113,7 @@ class ZBrushClient:
             config: Connection configuration. If None, reads from environment.
         """
         self.config = config or get_config_from_env()
+        self.last_pid: Optional[int] = None
         self._bridge: Optional[ZBrushBridge] = None
         
         # Initialize modules (will be connected when bridge is ready)
@@ -172,6 +173,7 @@ class ZBrushClient:
             raise RuntimeError(f"Failed to get ZBrush info: {response.get('message')}")
         
         result = response.get("result", {})
+        self.last_pid = result.get("pid")
         return ZBrushInfo(
             version=result.get("version", "Unknown"),
             platform=result.get("platform", "Unknown"),

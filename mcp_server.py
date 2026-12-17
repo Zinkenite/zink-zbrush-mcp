@@ -509,6 +509,105 @@ def register_tool(fn):
 # Scene/Project Tools
 # =============================================================================
 
+class VertexEdit(ToolInput):
+    index: int = Field(ge=0, strict=True)
+    xyz: List[float] = Field(min_length=3, max_length=3)
+
+
+class BridgeStep(ToolInput):
+    action: Literal["get_mesh_info", "get_active_subtool", "list_subtools", "select_subtool",
+                    "duplicate_subtool", "set_subdiv", "set_subtool_visibility", "get_transform",
+                    "set_camera_view", "clear_mask", "invert_mask", "mesh_transfer",
+                    "import_mesh", "append_mesh", "update_mesh"]
+    params: dict = Field(default_factory=dict)
+
+
+async def _geometry(ctx, command="mesh_transfer", **params):
+    client = ctx.request_context.lifespan_context.client
+    start = time.monotonic()
+    response = await client.execute_raw(command, params)
+    if response.get("status") != "success":
+        raise RuntimeError(response.get("message", "Bridge rejected operation"))
+    return {"success": True, **response["result"], "handler_ms": response.get("handler_ms"),
+            "queue_ms": response.get("queue_ms"), "roundtrip_ms": round((time.monotonic()-start)*1000, 3)}
+
+
+@register_tool
+async def zbrush_import_mesh(filepath: str, ctx: Context, subtool_index: Optional[int] = None) -> dict:
+    """Import a triangle/quad OBJ on a new duplicate using the specified subtool's scale."""
+    return await _geometry(ctx, mode="append", filepath=filepath, subtool_index=subtool_index)
+
+
+@register_tool
+async def zbrush_append_mesh(filepath: str, ctx: Context, subtool_index: Optional[int] = None) -> dict:
+    """Append OBJ as a separate active subtool. The original stays visible."""
+    return await zbrush_import_mesh(filepath, ctx, subtool_index)
+
+
+@register_tool
+async def zbrush_get_mesh_data(filepath: str, ctx: Context, subtool_index: Optional[int] = None) -> dict:
+    """Export level 1 to a new absolute OBJ or NPZ file. NPZ faces use zero-based indices and -1 triangle padding."""
+    return await _geometry(ctx, mode="read", filepath=filepath, subtool_index=subtool_index)
+
+
+@register_tool
+async def zbrush_get_polygroups(ctx: Context, subtool_index: Optional[int] = None) -> dict:
+    """Report base mesh OBJ group names and face counts. Requires group export enabled."""
+    return await _geometry(ctx, mode="groups", subtool_index=subtool_index)
+
+
+@register_tool
+async def zbrush_update_mesh(filepath: str, ctx: Context, subtool_index: Optional[int] = None,
+                             duplicate: bool = True, topology: Optional[str] = None) -> dict:
+    """Transfer positions from matching OBJ, preserving source connectivity and subdivision levels."""
+    return await _geometry(ctx, mode="update", filepath=filepath, subtool_index=subtool_index,
+                           duplicate=duplicate, topology=topology)
+
+
+@register_tool
+async def zbrush_set_vertex_positions(positions: List[VertexEdit], topology: str, ctx: Context,
+                                       subtool_index: Optional[int] = None, duplicate: bool = True) -> dict:
+    """Set zero-based OBJ positions in export coordinates. Use get_mesh_data's topology token."""
+    return await _geometry(ctx, mode="positions", positions=[p.model_dump() for p in positions],
+                           topology=topology, subtool_index=subtool_index, duplicate=duplicate)
+
+
+@register_tool
+async def zbrush_mask_by_vertices(indices: List[int], topology: str, ctx: Context,
+                                  subtool_index: Optional[int] = None) -> dict:
+    """Experimental GoZ mask on a duplicate. Zero-based base points. Inspect mask before editing."""
+    return await _geometry(ctx, mode="mask", indices=indices, topology=topology, subtool_index=subtool_index)
+
+
+@register_tool
+async def zbrush_batch_commands(commands: List[BridgeStep], ctx: Context) -> dict:
+    """Run up to 32 ordered actions in one request. Stops at first error without rollback."""
+    return await _geometry(ctx, "batch_commands", commands=[c.model_dump() for c in commands])
+
+
+@register_tool
+async def zbrush_capture_views(directory: str, views: List[str], ctx: Context) -> dict:
+    """Export named standard views into a new absolute directory and restore the transform."""
+    return await _geometry(ctx, "capture_views", directory=directory, views=views)
+
+
+@register_tool
+async def zbrush_create_checkpoint(filepath: str, ctx: Context) -> dict:
+    """Save As a new absolute .ZPR project. Changes the project's active save path."""
+    if not os.path.isabs(filepath) or not filepath.lower().endswith(".zpr") or os.path.exists(filepath):
+        raise ValueError("Choose an unused absolute .ZPR filename")
+    return await zbrush_save_project(ZBrushSaveProjectRequest(filepath=filepath), ctx)
+
+
+@register_tool
+async def zbrush_get_dialog_state(ctx: Context) -> dict:
+    """List visible Windows standard dialogs without dismissing them. Prime with get_info before long tasks."""
+    from src.zbrush_mcp.win32_dialogs import dialog_state
+    client = ctx.request_context.lifespan_context.client
+    pid = client.last_pid or (await client.get_info()).pid
+    return dialog_state(pid)
+
+
 @register_tool
 async def zbrush_get_info(ctx: Context) -> dict:
     """Get information about the connected ZBrush instance.

@@ -157,11 +157,14 @@ class SocketBridge(ZBrushBridge):
         except asyncio.TimeoutError as exc:
             raise BridgeError(f"Command '{command_type}' expired in queue. Nothing sent.") from exc
         try:
+            queued_ms = round((time.monotonic() - deadline + budget)*1000, 3)
             for attempt in range(2):
                 try:
-                    return await asyncio.wait_for(
+                    response = await asyncio.wait_for(
                         self._exchange(command_type, params or {}, deadline), deadline - time.monotonic()
                     )
+                    response["queue_ms"] = queued_ms
+                    return response
                 except asyncio.CancelledError:
                     await self._close_stream()
                     raise

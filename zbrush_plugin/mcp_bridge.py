@@ -34,7 +34,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "2.1.0"
+BRIDGE_VERSION = "2.2.0"
 
 
 _MAX_FRAME = 8 * 1024 * 1024
@@ -215,6 +215,132 @@ def _find_main_zbrush_hwnd() -> Optional[int]:
     return candidates[0][2]
 
 
+
+def _xyz(values):
+    if len(values) != 3 or any(isinstance(v, bool) for v in values):
+        raise ValueError("Expected three coordinates")
+    xyz = tuple(float(v) for v in values)
+    if not all(math.isfinite(v) and abs(v) <= 3.4e38 for v in xyz):
+        raise ValueError("Coordinates must be finite float32 values")
+    return xyz
+
+
+def _obj(path):
+    """Read the geometry contract only. Retain the source file for UV-safe edits."""
+    if not os.path.isabs(path) or not path.lower().endswith(".obj"):
+        raise ValueError("Expected an absolute local OBJ path")
+    vertices, groups, faces = [], {}, 0
+    digest = hashlib.sha256()
+    group = "default"
+    largest = 0
+    with open(path, encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            fields = line.partition("#")[0].split()
+            if not fields:
+                continue
+            key, *args = fields
+            if key == "v":
+                vertices.append(_xyz(args[:3]))
+            elif key == "g":
+                group = " ".join(args) or "default"
+            elif key == "f":
+                if len(args) not in (3, 4):
+                    raise ValueError("Triangulate n-gons before import to avoid a blocking dialog")
+                ids = [int(a.split("/")[0]) for a in args]
+                ids = [i if i >= 0 else len(vertices) + i + 1 for i in ids]
+                if min(ids) < 1 or len(set(ids)) != len(ids):
+                    raise ValueError("Invalid OBJ face indices")
+                largest = max(largest, *ids)
+                digest.update((" ".join(map(str, ids)) + "\n").encode())
+                groups[group] = groups.get(group, 0) + 1
+                faces += 1
+    if not faces or largest > len(vertices):
+        raise ValueError("Empty mesh or out-of-range face index")
+    digest.update(str(len(vertices)).encode())
+    return vertices, {"vertices": len(vertices), "faces": faces,
+                      "topology": digest.hexdigest(), "groups": groups}
+
+
+def _write_npz(path, points, source):
+    """NumPy v1 arrays without requiring NumPy in ZBrush's embedded interpreter."""
+    import struct
+    import zipfile
+
+    def header(dtype, rows, columns):
+        spec = repr({"descr": dtype, "fortran_order": False, "shape": (rows, columns)})
+        padding = (-(11 + len(spec))) % 64
+        body = spec.encode("ascii") + b" " * padding + b"\n"
+        return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(body)) + body
+
+    faces = bytearray()
+    seen = 0
+    with open(source, "rb") as stream:
+        for line in stream:
+            fields = line.partition(b"#")[0].split()
+            if fields and fields[0] == b"v":
+                seen += 1
+            if fields and fields[0] == b"f":
+                ids = [int(f.split(b"/")[0]) for f in fields[1:]]
+                ids = [i-1 if i > 0 else seen+i for i in ids]
+                faces.extend(struct.pack("<4i", *(ids + [-1]*(4-len(ids)))))
+    with zipfile.ZipFile(path, "x") as archive:
+        with archive.open("vertices.npy", "w") as stream:
+            stream.write(header("<f8", len(points), 3))
+            for xyz in points:
+                stream.write(struct.pack("<3d", *xyz))
+        archive.writestr("faces.npy", header("<i4", len(faces)//16, 4)+faces)
+
+
+def _rewrite_obj(source, dest, changes):
+    index = 0
+    with open(source, "rb") as src, open(dest, "xb") as out:
+        for line in src:
+            fields = line.split()
+            if fields and fields[0] == b"v":
+                if index in changes:
+                    line = b" ".join([b"v", *(("%.10g" % n).encode() for n in changes[index]),
+                                      *fields[4:]]) + b"\n"
+                index += 1
+            out.write(line)
+
+
+def _goz_mask(data, count, selected, verify=False):
+    """Replace the 16-bit mask chunk in a ZBrush-exported GoZ template."""
+    import struct
+    if not data.startswith(b"GoZb"):
+        raise ValueError("Invalid GoZ template")
+    pos = 32
+    out = bytearray(data[:pos])
+    found = False
+    observed = None
+    while pos + 8 <= len(data):
+        tag, size = struct.unpack_from("<II", data, pos)
+        if tag == 0:
+            break
+        if size < 8 or pos + size > len(data):
+            raise ValueError("Invalid GoZ chunk")
+        if tag == 10001:
+            if size != 16 + 12 * count or struct.unpack_from("<Q", data, pos+8)[0] != count:
+                raise ValueError("GoZ point count mismatch")
+            found = True
+        if tag == 30002:
+            observed = data[pos+16:pos+size]
+        else:
+            out.extend(data[pos:pos+size])
+        pos += size
+    if not found or len(data)-pos < 4 or any(data[pos:]):
+        raise ValueError("Incomplete GoZ mesh")
+    out.extend(struct.pack("<IIQ", 30002, 16+2*count, count))
+    mask = bytearray(b"\xff\xff" * count)
+    for i in selected:
+        if type(i) is not int or not 0 <= i < count:
+            raise ValueError("Invalid mask index")
+        struct.pack_into("<H", mask, i*2, 0)
+    if verify and observed != mask:
+        raise RuntimeError("Mask verification failed. Inspect the duplicate")
+    return bytes(out + mask + data[pos:])
+
+
 class ZBrushMCPBridge:
     """Bridge between MCP server and ZBrush."""
 
@@ -236,6 +362,9 @@ class ZBrushMCPBridge:
         self._outgoing: Dict[socket.socket, memoryview] = {}
 
         self._handlers = {
+            "mesh_transfer": self._mesh_transfer,
+            "capture_views": self._capture_views,
+            "batch_commands": self._batch_commands,
             # System
             "get_zbrush_info": self._handle_get_zbrush_info,
             "press": self._handle_press,
@@ -600,9 +729,13 @@ class ZBrushMCPBridge:
             if cmd_type == "execute_python" and os.getenv("ZBRUSH_MCP_ALLOW_PYTHON") != "1":
                 raise PermissionError("Python execution disabled. Set ZBRUSH_MCP_ALLOW_PYTHON=1 before starting ZBrush to opt in.")
             _log(f"Calling handler for {cmd_type}")
+            started = time.monotonic()
+            if cmd_type == "batch_commands":
+                params = dict(params, deadline=command.get("deadline"))
             result = handler(**params)
+            elapsed = (time.monotonic() - started) * 1000
             _log(f"Handler for {cmd_type} returned")
-            resp = {"status": "success", "result": result}
+            resp = {"status": "success", "result": result, "handler_ms": round(elapsed, 3)}
             if req_id is not None:
                 resp["id"] = req_id
             return resp
@@ -2208,6 +2341,216 @@ class ZBrushMCPBridge:
                 "height": int(zbc.get("Document:Height")),
             }
         return {"success": True, "filepath": filepath, "width": max_size, "height": max_size}
+
+    def _checked_copy(self):
+        before = zbc.get_subtool_count()
+        existing = {zbc.get_subtool_id(-1, n) for n in range(before)}
+        if len(existing) != before:
+            raise RuntimeError("Cannot verify source identities")
+        zbc.press("Tool:SubTool:Duplicate")
+        index = zbc.get_active_subtool_index()
+        if zbc.get_subtool_count() != before+1 or zbc.get_subtool_id() in existing:
+            raise RuntimeError("Could not verify duplicate selection, stopping before import")
+        return index
+
+    def _mesh_transfer(self, mode, filepath=None, subtool_index=None, positions=None,
+                       indices=None, duplicate=True, topology=None):
+        if mode not in ("append", "update", "positions", "mask", "read", "groups"):
+            raise ValueError("Unknown mesh operation")
+        if type(duplicate) is not bool:
+            raise ValueError("Expected boolean duplicate flag")
+        if mode in ("mask", "positions") and not topology:
+            raise ValueError("A topology token is required")
+        original_id = zbc.get_subtool_id()
+        keep = False
+        try:
+            if subtool_index is not None:
+                self._select_checked(subtool_index)
+            with tempfile.TemporaryDirectory(prefix="zink-") as folder:
+                base = os.path.join(folder, "base.obj")
+                incoming = os.path.join(folder, "edit.obj")
+                if mode != "append":
+                    levels = self._handle_set_subdiv(1)
+                    try:
+                        if levels["current_sdiv"] != 1:
+                            raise RuntimeError("Base subdivision unavailable")
+                        self._handle_export_mesh(base)
+                        counts = [int(zbc.query_mesh3d(k)[0]) for k in (0, 1)]
+                    finally:
+                        restored = self._handle_set_subdiv(levels["previous_sdiv"])
+                        if restored["current_sdiv"] != levels["previous_sdiv"]:
+                            raise RuntimeError("Cannot restore original subdivision")
+                    points, meta = _obj(base)
+                    if counts != [meta["vertices"], meta["faces"]]:
+                        raise ValueError("Incomplete export. Check visibility and OBJ export options")
+                    if topology is not None and meta["topology"] != topology:
+                        raise ValueError("Stale topology token")
+                if mode in ("read", "groups"):
+                    if mode == "read":
+                        if not os.path.isabs(filepath):
+                            raise ValueError("Expected absolute mesh output path")
+                        if filepath.lower().endswith(".npz"):
+                            _write_npz(filepath, points, base)
+                        elif filepath.lower().endswith(".obj"):
+                            import shutil
+                            with open(base, "rb") as src, open(filepath, "xb") as out:
+                                shutil.copyfileobj(src, out)
+                        else:
+                            raise ValueError("Expected OBJ or NPZ output")
+                        meta["filepath"] = filepath
+                    return meta
+                if mode in ("append", "update"):
+                    incoming = filepath
+                    new, details = _obj(incoming)
+                    if mode == "update":
+                        if details["topology"] != meta["topology"]:
+                            raise ValueError("Face order, winding or point count differs")
+                        incoming = os.path.join(folder, "edit.obj")
+                        _rewrite_obj(base, incoming, dict(enumerate(new)))
+                    else:
+                        meta = details
+                if mode == "positions":
+                    if not positions:
+                        raise ValueError("No positions supplied")
+                    changes = {}
+                    for row in positions:
+                        i = row["index"]
+                        if type(i) is not int or not 0 <= i < len(points) or i in changes:
+                            raise ValueError("Invalid or repeated vertex index")
+                        changes[i] = _xyz(row["xyz"])
+                    _rewrite_obj(base, incoming, changes)
+                if mode == "mask":
+                    if not indices or any(type(i) is not int or not 0 <= i < len(points) for i in indices):
+                        raise ValueError("Invalid or empty vertex selection")
+                copied = duplicate or mode in ("append", "mask")
+                if copied:
+                    self._checked_copy()
+                target = zbc.get_active_subtool_index()
+                state = self._handle_set_subdiv(1)
+                try:
+                    if state["current_sdiv"] != 1:
+                        raise RuntimeError("Cannot select base subdivision")
+                    if mode == "append" and state["max_sdiv"] > 1:
+                        zbc.press("Tool:Geometry:Del Higher")
+                        if self._handle_set_subdiv(1)["max_sdiv"] != 1:
+                            raise RuntimeError("Duplicate still has upper levels")
+                    if mode == "mask":
+                        template = os.path.join(folder, "base.GoZ")
+                        incoming = os.path.join(folder, "masked.GoZ")
+                        zbc.set_next_filename(template)
+                        zbc.press("Tool:Export")
+                        with open(template, "rb") as src, open(incoming, "xb") as out:
+                            out.write(_goz_mask(src.read(), len(points), indices))
+                    zbc.set_next_filename(incoming)
+                    zbc.press("Tool:Import")
+                    if zbc.get_active_subtool_index() != target:
+                        raise RuntimeError("Import changed active subtool unexpectedly")
+                    if int(zbc.query_mesh3d(0)[0]) != meta["vertices"] or int(zbc.query_mesh3d(1)[0]) != meta["faces"]:
+                        raise RuntimeError("Imported counts differ. Inspect the target before retrying")
+                    if mode == "mask":
+                        verify = os.path.join(folder, "verify.GoZ")
+                        zbc.set_next_filename(verify)
+                        zbc.press("Tool:Export")
+                        with open(verify, "rb") as stream:
+                            _goz_mask(stream.read(), len(points), indices, verify=True)
+                    if mode in ("update", "positions", "append"):
+                        check = os.path.join(folder, "check.obj")
+                        self._handle_export_mesh(check)
+                        actual, after = _obj(check)
+                        expected = new if mode != "positions" else (changes.get(i, p) for i, p in enumerate(points))
+                        if (mode != "append" and after["topology"] != meta["topology"]) or len(actual) != meta["vertices"] or any(
+                            not math.isclose(x, y, rel_tol=1e-5, abs_tol=1e-6)
+                            for a, b in zip(actual, expected) for x, y in zip(a, b)
+                        ):
+                            raise RuntimeError("Position or topology verification failed")
+                finally:
+                    if mode != "append" and zbc.get_active_subtool_index() == target:
+                        restored = self._handle_set_subdiv(state["previous_sdiv"])
+                        if restored["max_sdiv"] != state["max_sdiv"] or restored["current_sdiv"] != state["previous_sdiv"]:
+                            raise RuntimeError("Subdivision stack changed during import")
+                keep = True
+                return dict(meta, subtool_index=target, duplicated=copied, mode=mode,
+                            verification="mask" if mode == "mask" else "positions")
+        finally:
+            if not keep and zbc.get_subtool_id() != original_id:
+                for n in range(zbc.get_subtool_count()):
+                    if zbc.get_subtool_id(-1, n) == original_id:
+                        self._select_checked(n)
+                        break
+
+    def _capture_views(self, directory, views):
+        if not views or len(set(views)) != len(views) or any(v not in _CAMERA_VIEWS for v in views):
+            raise ValueError("Expected unique standard view names")
+        if not os.path.isabs(directory):
+            raise ValueError("Expected absolute output directory")
+        os.makedirs(directory, exist_ok=False)
+        previous = zbc.get_transform()
+        paths = []
+        try:
+            for view in views:
+                self._handle_set_camera_view(view)
+                path = os.path.join(directory, view+".png")
+                self._handle_export_viewport(path)
+                if not os.path.getsize(path):
+                    raise RuntimeError("Missing viewport output: "+path)
+                paths.append(path)
+        finally:
+            zbc.set_transform(*previous[:9])
+        return {"files": paths}
+
+    def _batch_commands(self, commands, deadline=None):
+        import inspect
+        allowed = {"get_mesh_info", "get_active_subtool", "list_subtools", "select_subtool",
+                   "duplicate_subtool", "set_subdiv", "set_subtool_visibility", "get_transform",
+                   "set_camera_view", "clear_mask", "invert_mask", "mesh_transfer"}
+        if not 1 <= len(commands) <= 32:
+            raise ValueError("Expected 1-32 steps")
+        commands = [dict(item) for item in commands]
+        for item in commands:
+            name = item["action"]
+            if name in ("import_mesh", "append_mesh", "update_mesh"):
+                mode = "update" if name == "update_mesh" else "append"
+                item["params"] = dict(item.get("params", {}), mode=mode)
+                item["action"] = name = "mesh_transfer"
+            if name not in allowed:
+                raise ValueError("Unsupported batch action: "+name)
+            params = item.get("params", {})
+            if name == "mesh_transfer":
+                mode = params.get("mode")
+                if mode not in ("read", "groups", "positions", "mask", "append", "update"):
+                    raise ValueError("Invalid mesh operation")
+                if mode in ("read", "append", "update") and not params.get("filepath"):
+                    raise ValueError("Missing filepath")
+            if name == "duplicate_subtool" and params.get("new_name"):
+                raise ValueError("Batch duplication does not support renaming")
+            inspect.signature(self._handlers[name]).bind(**params)
+        results = []
+        for item in commands:
+            start = time.monotonic()
+            name = item["action"]
+            try:
+                if deadline is not None and start >= deadline:
+                    raise TimeoutError("Batch expired before step")
+                if name == "duplicate_subtool":
+                    args = item.get("params", {})
+                    if args.get("source_index") is not None:
+                        self._select_checked(args["source_index"])
+                    value = {"index": self._checked_copy()}
+                else:
+                    value = self._handlers[name](**item.get("params", {}))
+                if name == "set_subdiv":
+                    requested = item["params"]["level"]
+                    if value["current_sdiv"] != (value["max_sdiv"] if requested == -1 else requested):
+                        raise RuntimeError("Requested subdivision unavailable")
+                if value.get("success") is False or value.get("error"):
+                    raise RuntimeError(str(value))
+                results.append({"action": name, "result": value,
+                                "ms": round((time.monotonic()-start)*1000, 3)})
+            except Exception as exc:
+                return {"success": False, "failed_index": len(results), "error": str(exc),
+                        "results": results}
+        return {"success": True, "results": results}
+
 
     def _handle_export_mesh(
         self,

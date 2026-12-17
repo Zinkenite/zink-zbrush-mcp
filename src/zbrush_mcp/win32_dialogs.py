@@ -337,3 +337,12 @@ def auto_fill_zbrush_save_dialog(
         stop_event.wait(poll_interval)
 
     return stats
+
+
+def dialog_state(pid: Optional[int]) -> Dict[str, Any]:
+    """Report standard modal windows only. Custom ZBrush notes may be invisible."""
+    if os.name != "nt" or not pid:
+        raise RuntimeError("Requires Windows and a connected ZBrush PID")
+    dialogs = [{"title": _get_window_text(hwnd), "text": _collect_dialog_body_text(hwnd)[:1024]}
+               for hwnd in _find_zbrush_dialogs(pid)]
+    return {"pid": pid, "dialogs": dialogs, "scope": "visible standard dialogs only"}
