@@ -8,32 +8,14 @@ The MCP client launches the Python server over standard input and output. The se
 
 | Workflow | Capabilities |
 | --- | --- |
-| Inspect a sculpt | List subtools, check visibility, read mesh counts and subdivision levels, and capture the viewport. |
+| Inspect a sculpt | List subtools, check visibility and subdivision levels, and read base mesh geometry and exported polygon groups. |
 | Edit and organize | Select, duplicate, or hide subtools, adjust transforms, configure brushes, apply strokes and masks, and toggle symmetry. |
-| Prepare geometry | Subdivide, decimate, remesh with DynaMesh or ZRemesher, and batch-process subtools. |
-| Review and export | Apply materials and Polypaint fills, capture BPR renders, save turntable frames, export OBJ, FBX, or STL meshes, and run Multi Map Exporter. |
+| Import and pose meshes | Append OBJ geometry as a separate subtool, export base geometry as OBJ or NPZ, and apply matching OBJ or individual vertex edits with topology and subdivision checks. |
+| Prepare geometry | Subdivide, decimate, remesh with DynaMesh or ZRemesher, and mask individual vertices using experimental GoZ support. |
+| Review and export | Apply materials and Polypaint fills, capture standard views and BPR renders, save turntable frames, export OBJ, FBX, or STL meshes, and run Multi Map Exporter. |
+| Automate a workflow | Run up to 32 ordered operations with timing and failure reports, save project checkpoints, and inspect standard Windows dialogs. |
 
-## What's new in 2.2.0
-
-This release adds 11 tools for a total of 78. You can now export a base mesh, edit it externally, and transfer the new positions to a duplicate while checking topology and subdivision levels.
-
-| Task | MCP tools |
-| --- | --- |
-| Add a prop as a separate subtool | `zbrush_import_mesh`, `zbrush_append_mesh` |
-| Read base geometry and exported groups | `zbrush_get_mesh_data` (OBJ or NPZ), `zbrush_get_polygroups` |
-| Apply a matching OBJ or individual vertex edits | `zbrush_update_mesh`, `zbrush_set_vertex_positions` |
-| Mask selected points on a duplicate | `zbrush_mask_by_vertices` (experimental GoZ support) |
-| Run up to 32 ordered operations and report timings | `zbrush_batch_commands` |
-| Save multiple views or a new project copy | `zbrush_capture_views`, `zbrush_create_checkpoint` |
-| Inspect standard Windows dialogs | `zbrush_get_dialog_state` |
-
-See [Geometry workflows](GEOMETRY.md) for example requests, file formats, verification checks and a live acceptance checklist. The new SDK workflows have automated mock coverage. Test imports and masks on a disposable project before using them on production sculpts.
-
-### Upgrading from 2.1
-
-1. Save your work and close ZBrush. Update the server checkout on `main` with `git pull --ff-only` and rerun the dependency installation below.
-2. Replace the installed copy of [mcp_bridge.py](zbrush_plugin/mcp_bridge.py) at the path used by your existing startup script.
-3. Restart ZBrush and your MCP client. Ask the client to run `zbrush_get_info` and confirm that the bridge reports `2.2.0`.
+The [geometry workflow guide](GEOMETRY.md) covers mesh edits, file formats, verification checks, and batching.
 
 ## Getting started
 
@@ -71,6 +53,10 @@ For clients that use an `mcpServers` JSON configuration, add the following entry
   }
 }
 ```
+
+### Updating an existing installation
+
+Keep the server and bridge on matching versions. Save your work and close ZBrush, update the server checkout and its dependencies, and replace the installed bridge file. Restart ZBrush and your MCP client, then run `zbrush_get_info` to verify the connection and bridge version.
 
 ## Try it
 
