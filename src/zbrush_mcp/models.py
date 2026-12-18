@@ -140,6 +140,7 @@ class DocumentInfo(BaseModel):
 
 class SubtoolInfo(BaseModel):
     """Information about a single subtool."""
+    id: Optional[int] = None
     index: int = Field(..., description="Subtool index")
     name: str = Field(..., description="Subtool name")
     visible: bool = Field(True, description="Whether subtool is visible")
@@ -186,7 +187,7 @@ class DuplicateSubtoolRequest(BaseModel):
 class DeleteSubtoolRequest(BaseModel):
     """Request to delete a subtool."""
     index: Optional[int] = Field(None, description="Index of subtool to delete (None=current)")
-    confirm: bool = Field(True, description="Skip confirmation dialog")
+    confirm: bool = Field(False, description="Explicit authorization for this deletion")
 
 
 class SubtoolVisibilityRequest(BaseModel):

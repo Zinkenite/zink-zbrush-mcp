@@ -34,7 +34,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-BRIDGE_VERSION = "2.4.0"
+BRIDGE_VERSION = "2.5.0"
 
 
 _MAX_FRAME = 8 * 1024 * 1024
@@ -362,6 +362,13 @@ class ZBrushMCPBridge:
         self._outgoing: Dict[socket.socket, memoryview] = {}
 
         self._handlers = {
+            "scene_snapshot": self._snapshot,
+            "select_id": self._activate_id,
+            "edit_by_id": self._edit_by_id,
+            "delete_ids": self._delete_ids,
+            "reorder": self._reorder,
+            "move_folder": self._move_folder,
+            "name_item": self._name_item,
             "mesh_transfer": self._mesh_transfer,
             "capture_views": self._capture_views,
             "batch_commands": self._batch_commands,
@@ -731,7 +738,7 @@ class ZBrushMCPBridge:
                 raise PermissionError("Python execution disabled. Set ZBRUSH_MCP_ALLOW_PYTHON=1 before starting ZBrush to opt in.")
             _log(f"Calling handler for {cmd_type}")
             started = time.monotonic()
-            if cmd_type == "batch_commands":
+            if cmd_type in ("batch_commands", "delete_ids"):
                 params = dict(params, deadline=command.get("deadline"))
             result = handler(**params)
             elapsed = (time.monotonic() - started) * 1000
@@ -1142,6 +1149,8 @@ class ZBrushMCPBridge:
                         "max_sdiv": max_sdiv,
                         "subdivision_level": sdiv,
                     }
+                    if hasattr(zbc, "get_subtool_id"):
+                        st["id"] = zbc.get_subtool_id(-1, i)
                     if include_poly_count:
                         try:
                             st["poly_count"] = int(zbc.query_mesh3d(1)[0])
@@ -1254,16 +1263,191 @@ class ZBrushMCPBridge:
             result["note"] = "Duplicate created without renaming. Rename it in ZBrush."
         return result
 
-    def _handle_delete_subtool(
-        self,
-        index: Optional[int] = None,
-        confirm: bool = True,
-    ) -> Dict[str, Any]:
-        if ZBRUSH_AVAILABLE:
-            if index is not None:
-                self._select_checked(index)
-            zbc.press("Tool:SubTool:Delete")
-        return {"deleted": True}
+    @staticmethod
+    def _ids():
+        ids = [zbc.get_subtool_id(-1, n) for n in range(zbc.get_subtool_count())]
+        if len(set(ids)) != len(ids) or any(type(i) is not int or i < 0 for i in ids):
+            raise RuntimeError("Missing or duplicate SubTool IDs")
+        return ids
+
+    def _resolve(self, identity):
+        ids = self._ids()
+        if type(identity) is not int or identity not in ids:
+            raise ValueError(f"Stale SubTool ID {identity}. Refresh scene snapshot")
+        return ids.index(identity)
+
+    def _activate_id(self, identity):
+        self._select_checked(self._resolve(identity))
+        if zbc.get_subtool_id() != identity:
+            raise RuntimeError("Selected SubTool changed")
+        return {"subtool_id": identity, "index": zbc.get_active_subtool_index()}
+
+    def _edit_by_id(self, subtool_id, action, params=None):
+        import inspect
+        allowed = {"set_subtool_visibility", "set_subdiv", "get_mesh_info", "get_transform",
+                   "move_subtool", "rotate_subtool", "scale_subtool", "clear_mask",
+                   "invert_mask", "mask_all", "blur_mask", "subdivide", "apply_material",
+                   "fill_color", "close_holes", "duplicate_subtool", "fit_to_view",
+                   "center_pivot", "export_mesh", "show_mesh_all"}
+        if action not in allowed or action not in self._handlers:
+            raise ValueError("Unsupported SubTool action")
+        args = dict(params or {})
+        if any("index" in k or k in ("subtool_id", "export_all", "new_name") for k in args):
+            raise ValueError("Target is supplied exclusively by SubTool ID")
+        handler = self._handlers[action]
+        inspect.signature(handler).bind(**args)
+        self._activate_id(subtool_id)
+        return dict(target_id=subtool_id, result=handler(**args), active_id=zbc.get_subtool_id())
+
+    def _snapshot(self, include_poly_count=False):
+        data = self._handle_list_subtools(True, include_poly_count)
+        ids = self._ids()
+        for row in data["subtools"]:
+            i = row["index"]
+            row["id"] = ids[i]
+            folder = zbc.get_subtool_folder_index(i)
+            row["folder_index"] = folder
+            row["folder"] = zbc.get_subtool_folder_name(i) if folder >= 0 else None
+        signature = [os.getpid(), zbc.get_active_tool_index(), ids]
+        data.update(active_id=zbc.get_subtool_id(), total_count=len(ids),
+                    scene_token=hashlib.sha256(json.dumps(signature).encode()).hexdigest())
+        return data
+
+    def _status(self, **fields):
+        # The UI thread may be blocked inside press(). Readers never need the bridge lock.
+        if not getattr(self, "_running", False) or not os.getenv("LOCALAPPDATA"):
+            return
+        path = os.path.join(os.environ["LOCALAPPDATA"], "ZBrushMCP", f"{self.port}.status")
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as out:
+                out.write(json.dumps(dict(fields, pid=os.getpid(), time=time.time())).encode())
+            os.replace(out.name, path)
+        except OSError:
+            _log("Could not publish operation status")
+
+    def _handle_delete_subtool(self, index=None, confirm=False, subtool_id=None):
+        if not ZBRUSH_AVAILABLE:
+            raise RuntimeError("The ZBrush SDK is unavailable")
+        if index is not None:
+            if subtool_id is not None and self._resolve(subtool_id) != index:
+                raise ValueError("ID and index disagree")
+            self._select_checked(index)
+        target = zbc.get_subtool_id() if subtool_id is None else subtool_id
+        return self._delete_ids([target], confirm)
+
+    def _delete_ids(self, subtool_ids, confirm=False, scene_token=None, checkpoint=None,
+                    deadline=None):
+        before = self._ids()
+        if not isinstance(subtool_ids, list) or not 1 <= len(subtool_ids) <= 128:
+            raise ValueError("Supply 1 to 128 SubTool IDs")
+        if any(type(x) is not int for x in subtool_ids) or len(set(subtool_ids)) != len(subtool_ids):
+            raise ValueError("Expected distinct integer IDs")
+        if not set(subtool_ids) < set(before):
+            raise ValueError("Stale IDs or attempted removal of the final SubTool")
+        if scene_token is not None and self._snapshot()["scene_token"] != scene_token:
+            raise ValueError("Scene changed. Refresh snapshot")
+        if confirm is not True:
+            return dict(success=False, status="confirmation_required", targets=subtool_ids,
+                        recovery="Verify target IDs and authorization, then pass confirm=true")
+        if checkpoint:
+            if not os.path.isabs(checkpoint) or not checkpoint.lower().endswith(".zpr"):
+                raise ValueError("Use a new absolute .ZPR path")
+            self._handle_save_project(checkpoint)
+        done = []
+        expected = before[:]
+        for target in subtool_ids:
+            try:
+                if deadline and time.monotonic() >= deadline:
+                    raise TimeoutError("Deadline expired before next deletion")
+                if self._ids() != expected:
+                    raise RuntimeError("Scene changed during batch")
+                self._activate_id(target)
+                if not zbc.is_enabled("Tool:SubTool:Delete"):
+                    raise RuntimeError("Delete unavailable")
+                self._status(action="delete", phase="awaiting_sdk", target=target, completed=done)
+                zbc.press_key("2", lambda: zbc.press("Tool:SubTool:Delete"))
+                expected.remove(target)
+                if self._ids() != expected:
+                    raise RuntimeError("Delete cancelled or unexpected IDs after deletion")
+                done.append(target)
+            except Exception as exc:
+                result = dict(success=False, status="unverified", completed=done,
+                              failed_id=target, error=str(exc), checkpoint=checkpoint,
+                              recovery="Inspect scene snapshot before retrying")
+                self._status(action="delete", **result)
+                return result
+        self._status(action="delete", phase="verified", completed=done)
+        return dict(deleted=True, completed=done, remaining_ids=expected, checkpoint=checkpoint)
+
+    def _reorder(self, subtool_id, destination, folder_name=None):
+        ids = self._ids()
+        if type(destination) is not int or not 0 <= destination < len(ids):
+            raise ValueError("Destination outside list")
+        self._activate_id(subtool_id)
+        for _ in range(2 * len(ids) + 2):
+            pos = self._resolve(subtool_id)
+            folder = zbc.get_subtool_folder_index(pos)
+            if pos == destination and (folder_name is None or
+                    (folder >= 0 and zbc.get_subtool_folder_name(pos) == folder_name)):
+                return dict(index=pos, subtool_id=subtool_id, folder_index=folder)
+            if pos == destination:
+                raise RuntimeError("Reached index outside requested folder. Inspect snapshot")
+            direction = 1 if destination > pos else -1
+            path = "Tool:SubTool:MoveDown" if direction > 0 else "Tool:SubTool:MoveUp"
+            if not zbc.is_enabled(path):
+                raise RuntimeError("Move unavailable. Inspect folder state")
+            zbc.press(path)
+            new = self._ids()
+            if (zbc.get_subtool_id() != subtool_id or
+                    [i for i in new if i != subtool_id] != [i for i in ids if i != subtool_id]
+                    or new.index(subtool_id) not in (pos, pos + direction)):
+                raise RuntimeError("Unexpected move. Inspect snapshot")
+            if new.index(subtool_id) == pos and zbc.get_subtool_folder_index(pos) == folder:
+                raise RuntimeError("Move did not change order or folder")
+        raise RuntimeError("Move limit reached")
+
+    def _move_folder(self, subtool_id, folder_name):
+        members = [i for i in range(len(self._ids())) if zbc.get_subtool_folder_index(i) >= 0
+                   and zbc.get_subtool_folder_name(i) == folder_name]
+        if not members or len({zbc.get_subtool_folder_index(i) for i in members}) != 1:
+            raise ValueError("Expected one matching folder")
+        pos = self._resolve(subtool_id)
+        destination = max(min(members), min(pos, max(members)))
+        return self._reorder(subtool_id, destination, folder_name)
+
+    def _name_item(self, subtool_id, name, folder=False):
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9 _-]{0,39}", name) or name.endswith(" "):
+            raise ValueError("Use 1-40 ASCII letters, numbers, underscores, spaces or hyphens")
+        pos = self._activate_id(subtool_id)["index"]
+        action = "New Folder" if folder else "Rename"
+        path = "Tool:SubTool:" + action
+        if not zbc.is_enabled(path):
+            raise RuntimeError("Naming unavailable in this ZBrush build")
+        # Use the bundled ZFileUtils via its ZScript ABI, never a caller-provided DLL.
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        if not ctypes.windll.kernel32.GetModuleFileNameW(None, buf, len(buf)):
+            raise RuntimeError("Cannot locate ZBrush installation")
+        dll = os.path.join(os.path.dirname(buf.value), "ZStartup", "ZPlugs64",
+                           "MacroData", "ZFileUtils64.dll").replace(chr(92), "/")
+        if not os.path.isfile(dll) or not re.fullmatch(r"[A-Za-z0-9_ ./():+-]+", dll):
+            raise RuntimeError("ZFileUtils unavailable")
+        self._name_tmp = tempfile.TemporaryDirectory(prefix="zink-name-")
+        script = os.path.join(self._name_tmp.name, "name.txt")
+        with open(script, "x", encoding="ascii") as out:
+            out.write(f'[If,([SubToolGetID]=={subtool_id}),\n'
+                      f'[FileExecute,"{dll}",RenameSetNext,"{name}"]\n[IPress,"{path}"]\n]\n')
+        self._status(action=action, phase="awaiting_sdk", target=subtool_id)
+        zbc.set_next_filename(script)
+        zbc.press("ZScript:Load")
+        pos = self._activate_id(subtool_id)["index"]
+        actual = zbc.get_subtool_folder_name(pos) if folder else self._get_current_subtool_name(pos)
+        self._status(action=action, phase="verified" if actual == name else "unverified",
+                     target=subtool_id)
+        if actual != name:
+            raise RuntimeError("Name not verified. Inspect scene before retrying")
+        return dict(subtool_id=subtool_id, name=actual, folder=folder)
 
     def _handle_set_subtool_visibility(
         self,
@@ -1288,10 +1472,7 @@ class ZBrushMCPBridge:
         if ZBRUSH_AVAILABLE:
             if index is not None:
                 self._select_checked(index)
-            if zbc.get_subtool_count() != 1:
-                raise NotImplementedError("Cannot safely rename individual subtools in a multi-subtool tool")
-            zbc.set_tool_path(zbc.get_active_tool_index(), new_name)
-            return {"renamed": new_name, "active_tool_path": zbc.get_active_tool_path()}
+            return self._name_item(zbc.get_subtool_id(), new_name)
         return {"renamed": new_name}
 
     def _handle_get_active_subtool(self) -> Dict[str, Any]:
@@ -2355,7 +2536,12 @@ class ZBrushMCPBridge:
         return index
 
     def _mesh_transfer(self, mode, filepath=None, subtool_index=None, positions=None,
-                       indices=None, duplicate=True, topology=None, source_state=None):
+                       indices=None, duplicate=True, topology=None, source_state=None, subtool_id=None):
+        if subtool_id is not None:
+            resolved = self._resolve(subtool_id)
+            if subtool_index is not None and subtool_index != resolved:
+                raise ValueError("ID and index disagree")
+            subtool_index = resolved
         if mode not in ("append", "update", "positions", "mask", "read", "groups"):
             raise ValueError("Unknown mesh operation")
         if type(duplicate) is not bool:
@@ -2480,7 +2666,7 @@ class ZBrushMCPBridge:
                         if restored["max_sdiv"] != state["max_sdiv"] or restored["current_sdiv"] != state["previous_sdiv"]:
                             raise RuntimeError("Subdivision stack changed during import")
                 keep = True
-                return dict(meta, subtool_index=target, duplicated=copied, mode=mode,
+                return dict(meta, subtool_index=target, subtool_id=zbc.get_subtool_id(), duplicated=copied, mode=mode,
                             verification="mask" if mode == "mask" else "positions")
         finally:
             if not keep and zbc.get_subtool_id() != original_id:

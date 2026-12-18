@@ -2,6 +2,10 @@
 
 Connect ZBrush 2026 on Windows to an AI assistant through the Model Context Protocol (MCP). A compatible client can inspect the open sculpt, run ZBrush tools, and automate repetitive work like preparing subtools for export.
 
+## Version 2.5
+
+[SubTool organization and recovery](ORGANIZATION.md) covers stable IDs, verified deletion, grouped merges, splitting, folders, batch renaming and viewport crops. Update both the server and the standalone bridge. Single deletion now requires an explicit target and `confirm=true`. Geometry copies use base-level faces and positions. Keep the originals for UVs, paint and subdivision history.
+
 ## Version 2.4
 
 [Mesh sessions and preview guide](SESSIONS.md) covers the new reversible editor, camera, references, validation and tool profiles. Update the server requirements (including Rtree) and the bundled bridge together. Save work before restarting ZBrush and your MCP client.

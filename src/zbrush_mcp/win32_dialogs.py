@@ -346,3 +346,39 @@ def dialog_state(pid: Optional[int]) -> Dict[str, Any]:
     dialogs = [{"title": _get_window_text(hwnd), "text": _collect_dialog_body_text(hwnd)[:1024]}
                for hwnd in _find_zbrush_dialogs(pid)]
     return {"pid": pid, "dialogs": dialogs, "scope": "visible standard dialogs only"}
+
+
+def startup_notice(pid: int, acknowledge: bool = False) -> dict:
+    """Only acknowledge the exact informational QuickSave notice, before SDK startup."""
+    if os.name != "nt" or pid <= 0:
+        raise ValueError("Expected a ZBrush PID on Windows")
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        raise ValueError("Process unavailable")
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(path))
+        if (not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size))
+                or os.path.basename(path.value).casefold() != "zbrush.exe"):
+            raise ValueError("Expected ZBrush.exe")
+        expected = ("note the most recent zbrush session was abnormally terminated. "
+                    "you may view the available quicksave files in lightbox/quicksave tab.")
+        dialogs = _find_zbrush_dialogs(pid)
+        if len(dialogs) != 1 or " ".join(_collect_dialog_body_text(dialogs[0]).split()) != expected:
+            return dict(matched=False, acknowledged=False)
+        hwnd = dialogs[0]
+        ok = _user32.FindWindowExW(hwnd, None, "Button", "OK")
+        if not ok or _user32.GetDlgCtrlID(ok) not in (1, 2):
+            raise RuntimeError("Unexpected notice controls")
+        if acknowledge:
+            if not _send_msg_timeout(ok, _BM_CLICK, 0, 0) or hwnd in _find_zbrush_dialogs(pid):
+                raise RuntimeError("Dismissal not verified")
+        return dict(matched=True, acknowledged=acknowledge, message=expected)
+    finally:
+        kernel.CloseHandle(handle)

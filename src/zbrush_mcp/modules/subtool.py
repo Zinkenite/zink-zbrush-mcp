@@ -37,7 +37,7 @@ class SubtoolModule(BaseModule):
         
         subtools = [
             SubtoolInfo(
-                index=st.get("index", i),
+                id=st.get("id"), index=st.get("index", i),
                 name=st.get("name", f"Subtool_{i}"),
                 visible=st.get("visible", True),
                 poly_count=st.get("poly_count"),
@@ -132,6 +132,8 @@ class SubtoolModule(BaseModule):
             "confirm": request.confirm,
         })
         result = self._check_response(response, "Delete subtool")
+        if not result.get("deleted"):
+            return ZBrushResponse(success=False, message=result.get("status", "Deletion unverified"), data=result)
         return ZBrushResponse(
             success=True,
             message="Subtool deleted",

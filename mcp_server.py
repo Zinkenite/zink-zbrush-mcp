@@ -47,7 +47,6 @@ from src.zbrush_mcp import (
     SelectSubtoolRequest,
     CreateSubtoolRequest,
     DuplicateSubtoolRequest,
-    DeleteSubtoolRequest,
     SubtoolVisibilityRequest,
     RenameSubtoolRequest,
     # Transform
@@ -180,7 +179,9 @@ class ZBrushDuplicateSubtoolRequest(ToolInput):
 
 
 class ZBrushDeleteSubtoolRequest(ToolInput):
-    """Request to delete a subtool."""
+    """Request to delete one subtool after checking its ID."""
+    subtool_id: Optional[int] = None
+    confirm: bool = Field(False, strict=True)
     index: Optional[int] = Field(None, description="Index of subtool to delete")
 
 
@@ -388,6 +389,8 @@ class ZBrushExportViewportRequest(ToolInput):
 
 class ZBrushCaptureViewportRequest(ToolInput):
     """Request to capture viewport for vision models."""
+    crop: Optional[tuple[float, float, float, float]] = Field(
+        None, description="Normalized viewport left, top, right, bottom. Cropped before resizing.")
     max_size: int = Field(800, ge=100, le=4096, description="Max image dimension")
     render_bpr: bool = Field(False, description="Perform BPR render first")
 
@@ -532,7 +535,7 @@ def register_tool(fn):
     profile = os.getenv("ZBRUSH_TOOL_PROFILE", "advanced")
     name = fn.__name__.removeprefix("zbrush_")
     common = {"get_capabilities", "get_info", "get_mesh_info", "get_active_subtool",
-              "list_subtools", "select_subtool", "see_viewport", "create_checkpoint",
+              "startup_notice", "scene_snapshot", "get_bridge_activity", "list_subtools", "select_subtool", "see_viewport", "create_checkpoint",
               "get_dialog_state", "get_operation_history", "list_mesh_sessions", "undo", "redo"}
     categories = {
         "essential": (),
@@ -541,7 +544,7 @@ def register_tool(fn):
                      "camera", "sculpt", "reference", "analysis", "job", "workflow", "raycast"),
         "sculpting": ("brush", "stroke", "mask", "sculpt", "surface", "region", "session",
                       "symmetry", "camera", "analysis", "reference", "subdiv"),
-        "production": ("export", "map", "painter", "batch", "render", "capture", "mme",
+        "production": ("merge", "split", "polygroup", "folder", "autogroups", "group_visible", "checkpoint", "export", "map", "painter", "batch", "render", "capture", "mme",
                        "subtool", "validate", "workflow", "session", "project"),
     }
     if profile != "advanced":
@@ -552,7 +555,7 @@ def register_tool(fn):
     readonly = name.startswith(("list_", "get_")) and name not in {"get_mesh_data","get_polygroups"}
     readonly |= name in {"analyze_mesh","compare_geometry","raycast","camera_query",
                          "surface_query","validate_sculpt","validate_batch","match_reference"}
-    destructive = name in {"delete_subtool", "load_project", "new_document", "update_mesh",
+    destructive = name in {"edit_subtool_by_id", "delete_subtools", "restore_checkpoint", "merge_subtools", "merge_visible", "merge_down", "rename_subtools", "move_to_folder", "reorder_subtools", "create_folder", "delete_subtool", "load_project", "new_document", "update_mesh",
                            "set_vertex_positions", "mesh_session", "batch_commands", "execute_python",
                            "decimate", "dynamesh", "zremesher", "press_button", "batch_decimate"}
     mcp.tool(annotations=ToolAnnotations(readOnlyHint=readonly, destructiveHint=destructive or None))(invoke)
@@ -580,7 +583,15 @@ class BridgeStep(ToolInput):
 async def _geometry(ctx, command="mesh_transfer", **params):
     client = ctx.request_context.lifespan_context.client
     start = time.monotonic()
-    response = await client.execute_raw(command, params)
+    try:
+        response = await client.execute_raw(command, params)
+    except Exception as exc:
+        if "timed out" not in str(exc).lower():
+            raise
+        raise RuntimeError(json.dumps(dict(
+            status="outcome_unknown", command=command, detail=str(exc),
+            recovery="Check get_bridge_activity and get_dialog_state, then scene_snapshot. Do not replay."
+        ))) from exc
     if response.get("status") != "success":
         raise RuntimeError(response.get("message", "Bridge rejected operation"))
     return {"success": True, **response["result"], "handler_ms": response.get("handler_ms"),
@@ -768,6 +779,7 @@ async def zbrush_list_subtools(request: ZBrushListSubtoolsRequest, ctx: Context)
         return {
             "subtools": [
                 {
+                    "id": st.id,
                     "index": st.index,
                     "name": st.name,
                     "visible": st.visible,
@@ -833,16 +845,15 @@ async def zbrush_duplicate_subtool(request: ZBrushDuplicateSubtoolRequest, ctx: 
 
 @register_tool
 async def zbrush_delete_subtool(request: ZBrushDeleteSubtoolRequest, ctx: Context) -> dict:
-    """Delete a subtool."""
-    client = ctx.request_context.lifespan_context.client
-    try:
-        result = await client.subtool.delete_subtool(DeleteSubtoolRequest(
-            index=request.index,
-        ))
-        return {"success": result.success, "message": result.message}
-    except Exception as e:
-        logger.error(f"Failed to delete subtool: {e}")
-        return {"success": False, "error": str(e)}
+    """Delete one authorized SubTool. Prefer subtool_id. Requires confirm=true."""
+    if request.subtool_id is None and request.index is None:
+        raise ValueError("Specify a SubTool ID or index")
+    if not request.confirm:
+        return {"success": False, "status": "confirmation_required"}
+    result = await _geometry(ctx, "delete_subtool", **request.model_dump())
+    if not result.get("deleted"):
+        result["success"] = False
+    return result
 
 
 @register_tool
@@ -1413,10 +1424,26 @@ async def zbrush_see_viewport(request: ZBrushCaptureViewportRequest, ctx: Contex
     """
     client = ctx.request_context.lifespan_context.client
     try:
+        if request.crop:
+            left, top, right, bottom = request.crop
+            if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+                raise ValueError("Invalid normalized crop")
         image_bytes = await client.render.capture_viewport(
-            max_size=request.max_size,
+            max_size=4096 if request.crop else request.max_size,
             render_bpr=request.render_bpr,
         )
+        if request.crop:
+            import io
+            from PIL import Image as PILImage
+            with PILImage.open(io.BytesIO(image_bytes)) as source:
+                w, h = source.size
+                box = (int(left*w), int(top*h), min(w, max(int(left*w)+1, round(right*w))),
+                       min(h, max(int(top*h)+1, round(bottom*h))))
+                region = source.crop(box)
+                region.thumbnail((request.max_size, request.max_size))
+                output = io.BytesIO()
+                region.save(output, "PNG")
+                image_bytes = output.getvalue()
         return Image(data=image_bytes, format="png")
     except Exception as e:
         logger.error(f"Failed to capture viewport: {e}")
@@ -2094,6 +2121,8 @@ async def zbrush_validate_batch(commands: List[BridgeStep], ctx: Context) -> dic
     return await _geometry(ctx, "validate_batch", commands=[c.model_dump() for c in commands])
 
 
+from src.zbrush_mcp.organize import register_organization
+register_organization(register_tool, _geometry, zbrush_create_checkpoint)
 from src.zbrush_mcp.studio import register_studio
 register_studio(register_tool, _geometry, zbrush_get_info)
 from src.zbrush_mcp.sessions import register_sessions
